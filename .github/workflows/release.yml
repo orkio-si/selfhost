@@ -1,0 +1,50 @@
+# github.com/orkio-si/selfhost: a tag makes the release (published by orkio/selfhost-public/publish.sh in Orkio's own
+# repository; never edited here). The tarball and starter get GitHub's build attestation, and SHA256SUMS
+# is signed with Orkio's release key, held in the "release" environment.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Package
+        run: |
+          set -euo pipefail
+          v="$GITHUB_REF_NAME"
+          mkdir -p dist "orkio-selfhost-$v"
+          cp install-selfhost.sh orkio-node fw-boxes.sh README.md allowed_signers "orkio-selfhost-$v/"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
+            -czf "dist/orkio-selfhost-$v.tar.gz" "orkio-selfhost-$v"
+          cp selfhost.sh dist/selfhost.sh
+          (cd dist && sha256sum "orkio-selfhost-$v.tar.gz" selfhost.sh > SHA256SUMS)
+      - name: Sign
+        env:
+          ORKIO_RELEASE_KEY: ${{ secrets.ORKIO_RELEASE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$ORKIO_RELEASE_KEY" > release.key
+          ssh-keygen -Y sign -f release.key -n orkio-selfhost dist/SHA256SUMS
+          rm -f release.key
+          ssh-keygen -Y verify -f allowed_signers -I release@orkio.si -n orkio-selfhost \
+            -s dist/SHA256SUMS.sig < dist/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/orkio-selfhost-*.tar.gz
+            dist/selfhost.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Orkio self-host $GITHUB_REF_NAME" \
+            --notes "Verify before installing: https://github.com/orkio-si/selfhost#verify"

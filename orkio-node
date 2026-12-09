@@ -1,0 +1,832 @@
+#!/usr/bin/env bash
+# orkio-node — worker sunucusunda müşteri kutularının yaşam döngüsü (Orkio Hub kurulum servisinin tek kapısı).
+#
+# Hub, bu sunucuya yalnız authorized_keys'teki zorunlu komutla gelir:
+#   from="<hub-ip>",command="/usr/local/sbin/orkio-node",no-pty,no-port-forwarding,... ssh-ed25519 … orkio-provisioner
+# Fiil SSH_ORIGINAL_COMMAND'dan (yerelde 1. argümandan), tüm girdiler stdin'den JSON gelir; argv'de sır yok.
+# Çıktı her zaman tek satır JSON: {"ok":true,...} ya da {"ok":false,"error":"..."}.
+#
+# Fiiller (idempotent):
+#   capacity                         {totalMb, usedMb, boxes, image, server, diskTotalGb, diskUsedGb}: usedMb is
+#                                    the sum of box limits, diskUsedGb the sum of box disk images (their full size,
+#                                    not what is written); server is the machine's real use for the panel
+#                                    (self-host): memory, disk, load, OS, uptime (null if it can't be read)
+#   status   {id?}                   {boxes:[{id,state,health,memoryMb,cpus,diskGb?}]}
+#   create   {id,memoryMb,cpus,diskGb?,boxPassword,hubUrl,hubApiKey,relayEndpoint}  → kutuyu aç, Hub'a kaydet
+#                                    diskGb yoksa bellekten (GB başına 10 GB, en az 10)
+#   start|stop {id}
+#   resize   {id,memoryMb,cpus,diskGb?}  canlı (docker update) + compose'a yazılır; disk yalnız büyür
+#   delete   {id,confirm:id}         konteyner + disk imajı + birimler + ağ silinir (geri alınamaz)
+#   stats    {id}                    {memUsedMb, memLimitMb, agents, cpuPercent}: anlık bellek, çalışan ajan süreci
+#                                    sayısı ve son 1 saniyedeki CPU (100 = bir çekirdek; kötüye kullanım izlemesi)
+#   logs     {id,lines?}             {container:[…], daemon:[…]}: konteyner çıktısının ve kutudaki daemon.log'un son
+#                                    satırları (varsayılan 200, en çok 500); salt okunur, kilit almaz
+#   backup   {id}                    home ve workspace birimlerinin tar.gz'si stdout'a: tek-JSON kuralının istisnası
+#                                    (hata yine JSON, çeken taraf arşivi doğrular). node_modules, .cache, .npm hariç;
+#                                    kutu çalışırken alınır, kilit almaz. Çeken: orkio/infra/backup/box-backup.sh
+#   upgrade  {id}                    compose'u güncel yapılandırmayla (BOX_IMAGE, erişim anahtarı) yeniden yazar,
+#                                    kutuyu yeniden oluşturur; birimler (dosyalar) korunur, çalışan ajanlar durur
+#   load-image                       stdin'den bir kutu imajı (docker save, gzip olabilir): yalnız
+#                                    orkio-box:<sürüm>-<commit> kabul edilir, BOX_IMAGE ona çevrilir; yeni kutular
+#                                    onunla açılır, mevcutlar `upgrade` ile geçer
+#   self-update                      stdin'den orkio-node'un yeni sürümü: sözdizimi denetiminden geçerse kurulur
+#   doctor                           yalnız yerelde (root): sorun olunca Orkio'ya gönderilecek düz metin özet;
+#                                    sürüm, sunucu, güvenlik duvarı, kutu sağlığı, kutudan ağ, kişi girişleri
+#                                    (yalnız var/yok), daemon uyarıları. Sır ve kod içermez.
+#   setup                            yalnız yerelde: orkio-node-boot.service'i kurar (Docker'dan önce disk
+#                                    imajlarını bağlar, host'u kutulara kapatır) ve hemen bir kez çalıştırır
+#   boot                             yalnız yerelde (servis çağırır): disk imajlarını bağla + host kuralı
+#   migrate-disk <id> [diskGb]       yalnız yerelde: birimli (eski) kutuyu kendi disk imajına taşır. Kutu durur,
+#                                    birimler imaja kopyalanır (rsync), compose yeniden yazılır, kutu eski
+#                                    durumuna döner. Eski birimler silinmez; hata olursa kutu birimlerine döner.
+#   drop-volumes <id>                yalnız yerelde: taşınmış kutunun artık kullanılmayan eski birimlerini siler
+#
+# Disk: her kutunun kendi ext4 imajı ($BOXES_DIR/<id>/disk.img, seyrek dosya), host'ta loop ile
+# $BOXES_DIR/<id>/disk'e bağlanır; içindeki home, workspace ve tmp alt klasörleri kutuya bind edilir
+# (lost+found kutuya girmez; Docker'ın subpath özelliği gerekmez). Bind kaynakları create_host_path:false:
+# imaj bağlı değilken Docker kutuyu açmaz, kök diske yazmaz. Bağlama açılışta orkio-node-boot.service'le
+# (Docker'dan önce) gelir. Kutuların host'un kendi adreslerine (genel IP dahil, ör. SSH) erişimi
+# INPUT'taki ORKIO-NODE-HOST zinciriyle kapalıdır; zincir boot'ta ve her create/start/upgrade'de yeniden kurulur.
+#
+# İki anahtar, iki rol (self-host: müşterinin sunucusu, ORKIO.md):
+#   command="/usr/local/sbin/orkio-node"           Hub'ın kurulum servisi: yukarıdaki kutu fiilleri
+#                                                  (self-host'ta backup ve logs reddedilir: SELFHOST=1)
+#   command="/usr/local/sbin/orkio-node --deploy"  Sunucu 2'nin yayını: yalnız capacity, status, load-image,
+#                                                  self-update (kutulara dokunamaz)
+# Yerelde (root, SSH_ORIGINAL_COMMAND yok) her fiil çalışır; self-host'ta müşteri kendi kutusunun
+# yedeğini ve loglarını böyle alır.
+#
+# Yapılandırma /etc/orkio-node.conf:  CAPACITY_MB=…  BOX_IMAGE=orkio-box:<sürüm>  SUBNET_POOL=172.20  BOXES_DIR=/opt/orkio-boxes
+#   ACCESS_PUBLIC_KEY=<Hub /api/orkio/access-key>  REQUIRE_RELAY_CREDENTIAL=0|1  (kişiye özel kutu anahtarları)
+#   DISK_CAPACITY_GB=… (kutu disk imajlarının toplamı için üst sınır; yoksa $BOXES_DIR diskinin %85'i)
+set -euo pipefail
+umask 077
+# Hata JSON'u alt kabuklardan da (id=$(box_id) gibi) gerçek çıktıya ulaşsın diye ayrı tanımlayıcı.
+exec 3>&1
+
+# ORKIO_NODE_CONF: yalnız yerel denemeler için (SSH'nin zorunlu komutu ortam değişkeni almaz).
+CONF=${ORKIO_NODE_CONF:-/etc/orkio-node.conf}
+[ -r "$CONF" ] && . "$CONF"
+CAPACITY_MB=${CAPACITY_MB:-0}
+BOX_IMAGE=${BOX_IMAGE:-orkio-box:0.11.2}
+SUBNET_POOL=${SUBNET_POOL:-172.20}
+BOXES_DIR=${BOXES_DIR:-/opt/orkio-boxes}
+ACCESS_PUBLIC_KEY=${ACCESS_PUBLIC_KEY:-}
+# Older box images only; current ones refuse credential-less relay clients regardless (access-token.ts).
+REQUIRE_RELAY_CREDENTIAL=${REQUIRE_RELAY_CREDENTIAL:-1}
+# Self-host (the customer's own server): set to 1 by install-selfhost.sh. Hub's key then runs the box
+# but can't pull its contents (backup, logs refused below); the customer runs those as local root.
+SELFHOST=${SELFHOST:-}
+DISK_CAPACITY_GB=${DISK_CAPACITY_GB:-}
+BOOT_UNIT=${ORKIO_NODE_BOOT_UNIT:-/etc/systemd/system/orkio-node-boot.service}
+LOCK=${ORKIO_NODE_LOCK:-/run/orkio-node.lock}
+LOG=${ORKIO_NODE_LOG:-/var/log/orkio-node.log}
+SELF=${ORKIO_NODE_SELF:-/usr/local/sbin/orkio-node}
+
+reply() { printf '%s\n' "$1"; }
+fail() { jq -cn --arg e "$1" '{ok:false,error:$e}' >&3; exit 1; }
+log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG"; }
+
+role=hub
+if [ "${1:-}" = --deploy ]; then role=deploy; shift; fi
+verb=${SSH_ORIGINAL_COMMAND:-${1:-}}
+HUB_VERBS=" capacity status create start stop resize delete stats logs backup upgrade "
+DEPLOY_VERBS=" capacity status load-image self-update "
+if [ "$role" = deploy ]; then allowed=$DEPLOY_VERBS
+elif [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then allowed=$HUB_VERBS
+else allowed="$HUB_VERBS load-image self-update doctor setup boot migrate-disk drop-volumes "; fi
+case "$allowed" in *" $verb "*) ;; *) fail "unknown_verb";; esac
+# Self-host: Hub's key manages the box but must not read its contents. `backup` is the home and
+# workspace volumes (the customer's code), `logs` is the daemon's output; both are refused for Hub
+# here. The customer runs them as local root (role=hub without SSH). box-backup.sh skips self-host
+# workers anyway, so nothing of ours calls these on a self-host box.
+if [ "$SELFHOST" = 1 ] && [ "$role" = hub ] && [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+  case " backup logs " in *" $verb "*) fail "refused_on_selfhost";; esac
+fi
+
+input='{}'
+case "$verb" in
+  capacity|load-image|self-update|doctor|setup|boot) ;;
+  # Local-only operator verbs take the box on the command line: `orkio-node migrate-disk <id> [diskGb]`.
+  migrate-disk|drop-volumes)
+    if [ -n "${2:-}" ]; then
+      input=$(jq -cn --arg id "$2" --arg gb "${3:-}" '{id:$id} + (if $gb == "" then {} else {diskGb:$gb} end)')
+    else input=$(head -c 65536); fi ;;
+  *) input=$(head -c 65536);; esac
+jq -e 'type == "object"' >/dev/null 2>&1 <<<"$input" || fail "invalid_json"
+field() { jq -r --arg k "$1" '.[$k] // empty' <<<"$input"; }
+
+box_id() {
+  local id; id=$(field id)
+  [[ "$id" =~ ^[a-z0-9]{6,12}$ ]] || fail "invalid_id"
+  printf '%s' "$id"
+}
+container() { printf 'orkio-%s' "$1"; }
+dir_of() { printf '%s/%s' "$BOXES_DIR" "$1"; }
+exists() { [ -f "$(dir_of "$1")/docker-compose.yml" ]; }
+
+# The machine itself for the panel (self-host): real use, unlike usedMb (the sum of box limits).
+# capacity is on the placement path, so the caller turns any failure here into null.
+server_facts() {
+  local mem disk load up os
+  mem=$(awk '/^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2} END {printf "%d %d", t / 1024, a / 1024}' /proc/meminfo)
+  disk=$(df -Pm /var/lib/docker 2>/dev/null || df -Pm /)
+  disk=$(awk 'NR == 2 {printf "%d %d", $2, $4}' <<<"$disk")
+  load=$(awk '{printf "%.2f", $1}' /proc/loadavg)
+  up=$(awk '{printf "%d", $1}' /proc/uptime)
+  os=$( (. /etc/os-release && printf '%s' "${PRETTY_NAME:-}") 2>/dev/null || true)
+  jq -cn --argjson mt "${mem% *}" --argjson ma "${mem#* }" --argjson dt "${disk% *}" --argjson df "${disk#* }" \
+    --argjson load "$load" --argjson up "$up" --arg os "$os" \
+    '{memTotalMb:$mt,memAvailableMb:$ma,diskTotalMb:$dt,diskFreeMb:$df,load1:$load,uptimeSec:$up,os:$os}'
+}
+
+box_limits_mb() {  # tanımlı tüm kutuların bellek sınırları toplamı (kapasite = sınır, gerçek kullanım değil)
+  local total=0 f
+  for f in "$BOXES_DIR"/*/box.json; do
+    [ -f "$f" ] || continue
+    total=$(( total + $(jq -r '.memoryMb' "$f") ))
+  done
+  printf '%s' "$total"
+}
+
+# --- Disk: one ext4 image per box (see the header). A box made before images has no diskGb in its
+# box.json and keeps its named volumes until `migrate-disk`.
+DISK_DIRS="home workspace tmp"
+disk_img() { printf '%s/disk.img' "$(dir_of "$1")"; }
+disk_mnt() { printf '%s/disk' "$(dir_of "$1")"; }
+has_disk() { [ -n "$(jq -r '.diskGb // empty' "$(dir_of "$1")/box.json" 2>/dev/null)" ]; }
+default_disk_gb() { local gb=$(( $1 / 1024 * 10 )); [ "$gb" -ge 10 ] || gb=10; printf '%s' "$gb"; }
+
+box_disks_gb() {  # committed disk: the full size of every box's image, written or not
+  local total=0 f gb
+  for f in "$BOXES_DIR"/*/box.json; do
+    [ -f "$f" ] || continue
+    gb=$(jq -r '.diskGb // 0' "$f"); total=$(( total + gb ))
+  done
+  printf '%s' "$total"
+}
+disk_capacity_gb() {
+  if [[ "$DISK_CAPACITY_GB" =~ ^[0-9]+$ ]]; then printf '%s' "$DISK_CAPACITY_GB"; return; fi
+  df -P -BG "$BOXES_DIR" 2>/dev/null | awk 'NR == 2 {sub(/G$/, "", $2); printf "%d", $2 * 85 / 100}'
+}
+disk_room() {  # $1=GB more to commit: fails when the images would outgrow the disk
+  local cap; cap=$(disk_capacity_gb)
+  [ -n "$cap" ] && [ $(( $(box_disks_gb) + $1 )) -le "$cap" ]
+}
+
+valid_disk() {  # the asked diskGb, or empty when none was sent
+  local gb; gb=$(field diskGb)
+  [ -z "$gb" ] && return 0
+  [[ "$gb" =~ ^[0-9]+$ ]] && [ "$gb" -ge 5 ] && [ "$gb" -le 4096 ] || fail "invalid_disk"
+  printf '%s' "$gb"
+}
+
+disk_mount() {  # $1=id: mounts the box's image if it isn't (idempotent)
+  local img mnt; img=$(disk_img "$1"); mnt=$(disk_mnt "$1")
+  [ -f "$img" ] || return 1
+  mkdir -p "$mnt"
+  mountpoint -q "$mnt" && return 0
+  mount -o loop,nodev,nosuid,noatime "$img" "$mnt"
+}
+
+# $1=id $2=GB: makes the image once (formatted under a temporary name, so a half-made image is never
+# taken for a real one), mounts it and makes its folders. Never formats an image that exists.
+disk_ensure() {
+  local id=$1 gb=$2 img mnt sub
+  img=$(disk_img "$id"); mnt=$(disk_mnt "$id")
+  if [ ! -f "$img" ]; then
+    rm -f "$img.new"
+    if ! { truncate -s "${gb}G" "$img.new" && mkfs.ext4 -q -F -m 0 "$img.new" >/dev/null 2>&1; }; then
+      rm -f "$img.new"; return 1
+    fi
+    chmod 600 "$img.new"; mv "$img.new" "$img"
+    log "disk $id ${gb}G"
+  fi
+  disk_mount "$id" || return 1
+  for sub in $DISK_DIRS; do
+    [ -d "$mnt/$sub" ] && continue
+    mkdir "$mnt/$sub" && chown 2200:2200 "$mnt/$sub" || return 1
+    if [ "$sub" = tmp ]; then chmod 1777 "$mnt/$sub"; else chmod 755 "$mnt/$sub"; fi
+  done
+}
+
+# $1=id $2=GB: grows the image and its file system in place, the box running or not. Never shrinks.
+disk_grow() {
+  local id=$1 gb=$2 img loop have
+  img=$(disk_img "$id"); disk_mount "$id" || return 1
+  have=$(stat -c %s "$img")
+  [ "$have" -lt $(( gb * 1073741824 )) ] || return 0
+  loop=$(losetup -j "$img" | cut -d: -f1 | head -n 1)
+  [ -n "$loop" ] || return 1
+  truncate -s "${gb}G" "$img" && losetup -c "$loop" && resize2fs "$loop" >/dev/null 2>&1 || return 1
+  log "disk grow $id ${gb}G"
+}
+
+disk_release() {  # $1=id: unmounts the box's image (its container is down); the loop device goes with it
+  local mnt; mnt=$(disk_mnt "$1")
+  mountpoint -q "$mnt" || return 0
+  umount "$mnt"
+}
+
+set_box() {  # $1=id, then jq arguments and filter: rewrites box.json atomically
+  local f; f="$(dir_of "$1")/box.json"; shift
+  jq "$@" "$f" > "$f.new" && mv "$f.new" "$f"
+}
+
+# --- The host itself: a box reaches nothing on this machine (sshd on the public IP, Docker, other
+# services), only the answers to what the host opened. Nothing a box needs lives here: Hub and the
+# relay are elsewhere, DNS goes through Docker's resolver in the box's own namespace. fw-workers.sh
+# (Sunucu 2) and fw-boxes.sh (self-host) guard the forwarding path; this chain is the host's own.
+HOST_CHAIN=ORKIO-NODE-HOST
+fw_host() {
+  local ipt tmp="$HOST_CHAIN-NEW"
+  for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null || continue
+    # Built beside the old one, then swapped in: never a moment without the rule.
+    $ipt -D INPUT -j "$tmp" 2>/dev/null || true; $ipt -F "$tmp" 2>/dev/null || true; $ipt -X "$tmp" 2>/dev/null || true
+    $ipt -N "$tmp" || return 1
+    $ipt -A "$tmp" -i br-orkio+ -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN || return 1
+    $ipt -A "$tmp" -i br-orkio+ -j DROP || return 1
+    $ipt -I INPUT 1 -j "$tmp" || return 1
+    while $ipt -D INPUT -j "$HOST_CHAIN" 2>/dev/null; do :; done
+    $ipt -F "$HOST_CHAIN" 2>/dev/null || true; $ipt -X "$HOST_CHAIN" 2>/dev/null || true
+    $ipt -E "$tmp" "$HOST_CHAIN" || return 1
+  done
+}
+
+state_of() {
+  local c; c=$(container "$1")
+  docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null || printf 'missing none'
+}
+
+valid_size() {
+  local mem cpus; mem=$(field memoryMb); cpus=$(field cpus)
+  [[ "$mem" =~ ^[0-9]+$ ]] && [ "$mem" -ge 512 ] && [ "$mem" -le 65536 ] || fail "invalid_memory"
+  [[ "$cpus" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "invalid_cpus"
+  awk -v c="$cpus" 'BEGIN{exit !(c >= 0.25 && c <= 32)}' || fail "invalid_cpus"
+}
+
+free_subnet() {  # 172.20.0.0/16 içinde kullanılmayan ilk /28
+  local used n a b
+  # tek satıra, boşlukla ayrılmış: aşağıdaki " $used " eşleşmesi satır sonlarında kaçırmasın
+  used=$( { docker network ls -q | xargs -r docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null; cat "$BOXES_DIR"/*/box.json 2>/dev/null | jq -r '.subnet' 2>/dev/null || true; } | tr -s '[:space:]' ' ')
+  for n in $(seq 0 4095); do
+    a=$(( n / 16 )); b=$(( (n % 16) * 16 ))
+    case " $used " in *" $SUBNET_POOL.$a.$b/28 "*) continue;; esac
+    printf '%s.%s.%s' "$SUBNET_POOL" "$a" "$b"; return 0
+  done
+  fail "no_subnet"
+}
+
+write_compose() {  # $1=id $2=memoryMb $3=cpus $4=subnet-tabanı(a.b.c) $5=relayEndpoint $6=hubUrl
+  local id=$1 mem=$2 cpus=$3 base=$4 relay=$5 hub=$6 d; d=$(dir_of "$id")
+  local gw="${base%.*}.$(( ${base##*.} + 1 ))" ip="${base%.*}.$(( ${base##*.} + 2 ))"
+  # The home under its Orkio name, and under the old one for paths a box stored before
+  # (orkio-box-entrypoint): one folder, two places.
+  local mounts named
+  if has_disk "$id"; then
+    local m; m=$(disk_mnt "$id")
+    # Folders of the box's own disk image. create_host_path false: with the image not mounted the
+    # folders don't exist and Docker refuses to start the box instead of writing to the host's disk.
+    mounts="      - { type: bind, source: $m/home, target: /home/orkio, bind: { create_host_path: false } }
+      - { type: bind, source: $m/home, target: /home/paseo, bind: { create_host_path: false } }
+      - { type: bind, source: $m/workspace, target: /workspace, bind: { create_host_path: false } }
+      - { type: bind, source: $m/tmp, target: /tmp, bind: { create_host_path: false } }"
+    named=""
+  else
+    mounts="      - home:/home/orkio
+      - home:/home/paseo
+      - workspace:/workspace
+      - tmp:/tmp"
+    named="volumes:
+  home: { name: orkio-$id-home }
+  workspace: { name: orkio-$id-workspace }
+  tmp: { name: orkio-$id-tmp }"
+  fi
+  cat > "$d/docker-compose.yml.new" <<EOF
+# Orkio müşteri kutusu $id — orkio-node tarafından üretildi; elle düzenleme. Şablon: /opt/orkio-t1.
+name: orkio-$id
+services:
+  box:
+    image: $BOX_IMAGE
+    pull_policy: never
+    container_name: orkio-$id
+    hostname: orkio-$id
+    restart: unless-stopped
+    stop_grace_period: 30s
+    user: "2200:2200"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true", "apparmor=docker-default"]
+    ipc: private
+    sysctls: { net.ipv6.conf.all.disable_ipv6: "1" }
+    cpus: $cpus
+    mem_limit: ${mem}m
+    memswap_limit: ${mem}m
+    mem_reservation: 256m
+    pids_limit: 512
+    shm_size: 128m
+    ulimits: { nofile: { soft: 65536, hard: 65536 } }
+    environment:
+      PASEO_PASSWORD: \${BOX_PASSWORD:?BOX_PASSWORD gerekli}
+      PASEO_LISTEN: 0.0.0.0:6767
+      PASEO_RELAY_ENABLED: "true"
+      PASEO_RELAY_ENDPOINT: $relay
+      PASEO_RELAY_USE_TLS: "true"
+      PASEO_RELAY_PUBLIC_ENDPOINT: $relay
+      PASEO_RELAY_PUBLIC_USE_TLS: "true"
+      PASEO_HUB_URL: $hub
+      NODE_OPTIONS: "--max-old-space-size=$(( mem * 3 / 4 ))"
+      ORKIO_ACCESS_PUBLIC_KEY: "$ACCESS_PUBLIC_KEY"
+      ORKIO_REQUIRE_RELAY_CREDENTIAL: "$REQUIRE_RELAY_CREDENTIAL"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      DISABLE_AUTOUPDATER: "1"
+    volumes:
+$mounts
+    tmpfs: ["/var/tmp:size=64m,mode=1777"]
+    networks:
+      net: { ipv4_address: $ip }
+    logging: { driver: json-file, options: { max-size: 20m, max-file: "3" } }
+networks:
+  net:
+    name: orkio-$id-net
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-orkio-${id:0:6}
+      com.docker.network.bridge.enable_icc: "false"
+      com.docker.network.bridge.enable_ip_masquerade: "true"
+    ipam: { config: [ { subnet: $base/28, gateway: $gw } ] }
+$named
+EOF
+  mv "$d/docker-compose.yml.new" "$d/docker-compose.yml"
+}
+
+# The image's HEALTHCHECK runs first 30 s after start, so Docker says "healthy" at 30 or 60 s however
+# fast the daemon comes up. Its probe is asked directly every 2 s instead, for up to 2 min as before.
+wait_healthy() {
+  local s c end=$(( SECONDS + 120 )); c=$(container "$1")
+  while [ "$SECONDS" -lt "$end" ]; do
+    s=$(state_of "$1"); [ "${s#* }" = healthy ] && return 0
+    docker exec "$c" node -e "require('http').get({hostname:'127.0.0.1',port:6767,path:'/api/health'},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))" >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+hub_daemon_id() {
+  docker exec "$(container "$1")" paseo hub status --json 2>/dev/null | jq -r '(if type=="array" then .[0] else . end) | .daemon // .daemonId // empty' 2>/dev/null || true
+}
+
+# Yeni kutuda boş "klasör seç" ekranı yerine hazır bir başlangıç projesi: /workspace/my-first-project
+# (README'li git deposu, Paseo projesi + yerel çalışma alanı). Varsa dokunmaz; başarısızlık kutuyu düşürmez.
+seed_starter_project() {
+  local c; c=$(container "$1")
+  docker exec "$c" test -e /workspace/my-first-project && return 0
+  if docker exec -i "$c" sh -c '
+      p=/workspace/my-first-project
+      mkdir -p "$p" && cat > "$p/README.md" && cd "$p" && git init -q -b main &&
+      paseo project create "$p" && paseo workspace create --path "$p" --isolation local --title "My first project"
+    ' >/dev/null 2>&1 <<'MD'
+# My first project
+
+This folder lives on your Orkio box. Agents you start here keep working after you close the app.
+
+## Before your first agent: connect Claude
+
+1. On the Orkio home screen, use **Connect Claude**: sign in to Claude in the tab it opens and paste the code back.
+   (Or open a **Terminal** tab here and run `claude auth login`.)
+2. Open a new tab, choose **Agent**, and give it a task.
+
+## Your own code
+
+Clone a repository with `git clone` in the terminal, or create folders under `/workspace`.
+Everything under `/workspace` and your home folder is kept when the box restarts.
+MD
+  then log "seed $1"; else log "seed $1 failed"; fi
+}
+
+# A named volume took the image's files on first use; a bind mount doesn't. A new box's empty home and
+# workspace get them once, copied from the image as they were before. $1=id
+# The marker sits at the image's root, outside what the box sees.
+seed_from_image() {
+  local m; m=$(disk_mnt "$1")
+  [ -e "$m/.seeded" ] && return 0
+  docker run --rm --network none --user 0:0 --entrypoint /bin/sh \
+    -v "$m/home:/seed/home" -v "$m/workspace:/seed/workspace" "$BOX_IMAGE" -c '
+      set -e
+      cp -a /home/orkio/. /seed/home/
+      if [ -d /workspace ]; then cp -a /workspace/. /seed/workspace/; fi
+      chown 2200:2200 /seed/home /seed/workspace' >/dev/null 2>&1 || return 1
+  touch "$m/.seeded"
+}
+
+do_create() {
+  local id mem cpus pw hub key relay d base gb
+  id=$(box_id); valid_size; mem=$(field memoryMb); cpus=$(field cpus)
+  gb=$(valid_disk); [ -n "$gb" ] || gb=$(default_disk_gb "$mem")
+  pw=$(field boxPassword); hub=$(field hubUrl); key=$(field hubApiKey); relay=$(field relayEndpoint)
+  [[ "$pw" =~ ^[A-Za-z0-9_-]{24,128}$ ]] || fail "invalid_password"  # .env ve compose değişkeni: yalnız base64url
+  [[ "$hub" =~ ^https://[a-z0-9.-]+$ ]] || fail "invalid_hub_url"
+  [[ "$relay" =~ ^[a-z0-9.-]+:[0-9]+$ ]] || fail "invalid_relay"
+  d=$(dir_of "$id")
+  fw_host || fail "firewall_failed"
+  if ! exists "$id"; then
+    # köprü adı ilk 6 karakterden gelir (br-orkio-xxxxxx, 15 karakter sınırı); yarım kalmış bir önceki
+    # deneme (kendi klasörü) çakışma sayılmaz
+    local other
+    for other in "$BOXES_DIR/${id:0:6}"*; do
+      [ -e "$other" ] && [ "$other" != "$d" ] && fail "id_prefix_conflict"
+    done
+    # A half-made earlier try already holds its place in the sums: don't count it twice.
+    local held=0 heldMb=0
+    if [ -f "$d/box.json" ]; then
+      held=$(jq -r '.diskGb // 0' "$d/box.json"); heldMb=$(jq -r '.memoryMb // 0' "$d/box.json")
+    fi
+    [ $(( $(box_limits_mb) - heldMb + mem )) -le "$CAPACITY_MB" ] || fail "no_capacity"
+    disk_room $(( gb - held )) || fail "no_capacity_disk"
+    if [ -f "$d/box.json" ]; then base=$(jq -r '.subnet' "$d/box.json"); base=${base%/*}; else base=$(free_subnet); fi
+    mkdir -p "$d"; chmod 700 "$d"
+    printf 'BOX_PASSWORD=%s\n' "$pw" > "$d/.env"
+    # box.json first, so a failure below is retried at the same place; the compose file comes last
+    # and is what makes the box exist.
+    jq -cn --arg id "$id" --argjson m "$mem" --arg c "$cpus" --arg s "$base/28" --argjson g "$gb" \
+      '{id:$id, memoryMb:$m, cpus:$c, diskGb:$g, subnet:$s, createdAt:(now|todate)}' > "$d/box.json"
+    disk_ensure "$id" "$gb" && disk_grow "$id" "$gb" || fail "disk_failed"
+    seed_from_image "$id" || fail "seed_failed"
+    write_compose "$id" "$mem" "$cpus" "$base" "$relay" "$hub"
+    log "create $id ${mem}MB ${cpus}cpu ${gb}GB $base/28"
+  fi
+  if has_disk "$id"; then disk_mount "$id" || fail "disk_mount_failed"; fi
+  (cd "$d" && docker compose up -d --quiet-pull >/dev/null 2>&1) || fail "compose_up_failed"
+  wait_healthy "$id" || fail "not_healthy"
+  seed_starter_project "$id"
+  local daemon; daemon=$(hub_daemon_id "$id")
+  if [ -z "$daemon" ] && [ -n "$key" ]; then
+    printf '%s\n' "$key" | docker exec -i "$(container "$id")" sh -c 'read -r K; PASEO_HUB_API_KEY="$K" paseo hub connect >/dev/null 2>&1' \
+      || fail "hub_connect_failed"
+    sleep 2; daemon=$(hub_daemon_id "$id")
+    log "hub connect $id -> ${daemon:-?}"
+  fi
+  jq -cn --arg id "$id" --arg d "$daemon" --arg st "$(state_of "$id")" '{ok:true, id:$id, daemonId:$d, state:$st}'
+}
+
+do_status() {
+  local only f id st
+  only=$(field id)
+  printf '{"ok":true,"boxes":['
+  local first=1
+  for f in "$BOXES_DIR"/*/box.json; do
+    [ -f "$f" ] || continue
+    id=$(jq -r .id "$f"); [ -n "$only" ] && [ "$only" != "$id" ] && continue
+    st=$(state_of "$id")
+    [ $first = 1 ] || printf ','; first=0
+    jq -c --arg s "${st% *}" --arg h "${st#* }" \
+      '{id, memoryMb, cpus, state:$s, health:$h} + (if .diskGb then {diskGb} else {} end)' "$f" | tr -d '\n'
+  done
+  printf ']}\n'
+}
+
+do_power() {  # start|stop
+  local id; id=$(box_id); exists "$id" || fail "unknown_box"
+  if [ "$1" = start ]; then
+    # A failed firewall rebuild must not keep a paying customer's box down; the old chain stays.
+    fw_host || log "firewall failed on start $id"
+    if has_disk "$id"; then disk_mount "$id" || fail "disk_mount_failed"; fi
+    (cd "$(dir_of "$id")" && docker compose up -d >/dev/null 2>&1) || fail "start_failed"
+  else (cd "$(dir_of "$id")" && docker compose stop >/dev/null 2>&1) || fail "stop_failed"; fi
+  log "$1 $id"
+  jq -cn --arg id "$id" --arg st "$(state_of "$id")" '{ok:true,id:$id,state:$st}'
+}
+
+do_resize() {
+  local id mem cpus d gb; id=$(box_id); valid_size; mem=$(field memoryMb); cpus=$(field cpus); gb=$(valid_disk)
+  exists "$id" || fail "unknown_box"; d=$(dir_of "$id")
+  local current; current=$(jq -r .memoryMb "$d/box.json")
+  [ $(( $(box_limits_mb) - current + mem )) -le "$CAPACITY_MB" ] || fail "no_capacity"
+  # The disk only grows (a smaller one is ignored: shrinking could cut the box's files), and only on a
+  # box with its own image; a box still on volumes moves with migrate-disk first. Grown before the
+  # memory, so a refusal for disk room leaves the box as it was.
+  if [ -n "$gb" ] && has_disk "$id"; then
+    local have; have=$(jq -r .diskGb "$d/box.json")
+    if [ "$gb" -gt "$have" ]; then
+      disk_room $(( gb - have )) || fail "no_capacity_disk"
+      disk_grow "$id" "$gb" || fail "disk_grow_failed"
+      set_box "$id" --argjson g "$gb" '.diskGb=$g'
+    fi
+  fi
+  docker update --memory "${mem}m" --memory-swap "${mem}m" --cpus "$cpus" "$(container "$id")" >/dev/null 2>&1 || fail "update_failed"
+  sed -i -E "s/^    cpus: .*/    cpus: $cpus/; s/^    mem_limit: .*/    mem_limit: ${mem}m/; s/^    memswap_limit: .*/    memswap_limit: ${mem}m/" "$d/docker-compose.yml"
+  jq --argjson m "$mem" --arg c "$cpus" '.memoryMb=$m | .cpus=$c' "$d/box.json" > "$d/box.json.new" && mv "$d/box.json.new" "$d/box.json"
+  log "resize $id ${mem}MB ${cpus}cpu"
+  jq -cn --arg id "$id" '{ok:true,id:$id}'
+}
+
+do_delete() {
+  local id d; id=$(box_id)
+  [ "$(field confirm)" = "$id" ] || fail "confirm_mismatch"
+  d=$(dir_of "$id")
+  if ! exists "$id"; then
+    # A create that stopped before its compose file never ran a box: only its empty image goes.
+    if [ -d "$d" ]; then disk_release "$id" || fail "umount_failed"; rm -rf "$d"; fi
+    jq -cn --arg id "$id" '{ok:true,id:$id,deleted:false}'; return
+  fi
+  (cd "$d" && docker compose down -v --remove-orphans >/dev/null 2>&1) || fail "down_failed"
+  # A migrated box's old volumes are no longer in its compose file, so down -v leaves them.
+  local v; for v in home workspace tmp; do docker volume rm "orkio-$id-$v" >/dev/null 2>&1 || true; done
+  # Unmounted before anything is removed: rm -rf must never walk into a mounted image.
+  disk_release "$id" || fail "umount_failed"
+  rm -rf "$d"
+  log "delete $id"
+  jq -cn --arg id "$id" '{ok:true,id:$id,deleted:true}'
+}
+
+# Panel ve site menüsü için: bellek (cgroup, MB) ve ajan CLI süreçleri (claude/codex) sayısı. Kilit almaz.
+do_stats() {
+  local id c pid cg cur max agents; id=$(box_id); exists "$id" || fail "unknown_box"; c=$(container "$id")
+  pid=$(docker inspect -f '{{.State.Pid}}' "$c" 2>/dev/null || echo 0)
+  if [ "${pid:-0}" = 0 ]; then jq -cn --arg id "$id" '{ok:true,id:$id,running:false}'; return; fi
+  cg="/sys/fs/cgroup$(cut -d: -f3 "/proc/$pid/cgroup" | head -1)"
+  cur=$(cat "$cg/memory.current" 2>/dev/null || echo 0); max=$(cat "$cg/memory.max" 2>/dev/null || echo max)
+  [ "$max" = max ] && max=$(( $(jq -r .memoryMb "$(dir_of "$id")/box.json") * 1048576 ))
+  agents=$(docker top "$c" -eo pid,comm 2>/dev/null | awk 'NR > 1 && ($2 == "claude" || $2 == "codex")' | wc -l)
+  local u1 u2 cpu=0
+  u1=$(awk '$1 == "usage_usec" {print $2}' "$cg/cpu.stat" 2>/dev/null || echo 0); sleep 1
+  u2=$(awk '$1 == "usage_usec" {print $2}' "$cg/cpu.stat" 2>/dev/null || echo 0)
+  [ -n "$u1" ] && [ -n "$u2" ] && cpu=$(( (u2 - u1) / 10000 ))
+  # The image the container was made from: Hub compares it with this server's BOX_IMAGE (capacity) to move
+  # an idle box onto the current one (provisioner.ts, ORKIO_BOX_AUTO_UPGRADE).
+  local image; image=$(docker inspect -f '{{.Config.Image}}' "$c" 2>/dev/null || true)
+  jq -cn --arg id "$id" --argjson u "$(( cur / 1048576 ))" --argjson m "$(( max / 1048576 ))" --argjson a "${agents:-0}" \
+    --argjson p "${cpu:-0}" --arg image "${image:-}" \
+    '{ok:true,id:$id,running:true,memUsedMb:$u,memLimitMb:$m,agents:$a,cpuPercent:$p} + (if $image == "" then {} else {image:$image} end)'
+}
+if [ "$verb" = stats ]; then do_stats; exit 0; fi
+
+# Kutunun loguna dışarıdan başka yol yok; operatörün bir üyenin neden bir şey göremediğini anlaması için.
+do_logs() {
+  local id c lines; id=$(box_id); exists "$id" || fail "unknown_box"; c=$(container "$id")
+  lines=$(field lines); [[ "$lines" =~ ^[0-9]{1,3}$ ]] || lines=200
+  [ "$lines" -le 500 ] || lines=500
+  # Through files, not arguments: a few hundred log lines exceed the argument limit.
+  local tmp; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN
+  docker logs --tail "$lines" "$c" >"$tmp/out" 2>&1 || true
+  docker exec "$c" sh -c 'tail -n "$1" "${PASEO_HOME:-$HOME/.paseo}/daemon.log" 2>/dev/null' sh "$lines" >"$tmp/daemon" 2>/dev/null || true
+  jq -cn --arg id "$id" --rawfile o "$tmp/out" --rawfile d "$tmp/daemon" \
+    '{ok:true,id:$id,container:($o|split("\n")),daemon:($d|split("\n"))}'
+}
+if [ "$verb" = logs ]; then do_logs; exit 0; fi
+
+do_doctor() {  # yerel root için: kutunun neden çalışmadığını birkaç saniyede gösterir
+  local d id c h
+  echo "== orkio-node"; echo "image: $BOX_IMAGE  capacity: $CAPACITY_MB MB  selfhost: ${SELFHOST:-0}"
+  echo "== server"; server_facts 2>/dev/null || echo "unreadable"
+  echo "== docker: $(docker version --format '{{.Server.Version}}' 2>&1 | head -n 1)"
+  for h in fw-boxes fw-boxes-post orkio-node-boot; do echo "$h: $(systemctl is-active "$h" 2>&1)"; done
+  echo "host chain: $(iptables -C INPUT -j "$HOST_CHAIN" 2>/dev/null && echo on || echo MISSING)"
+  echo "disk: $(box_disks_gb) GB of $(disk_capacity_gb) GB committed to box images"
+  for d in "$BOXES_DIR"/*/; do
+    [ -d "$d" ] || continue
+    id=$(basename "$d"); c=$(container "$id")
+    echo "== box $id"
+    docker inspect -f 'state: {{.State.Status}}  health: {{if .State.Health}}{{.State.Health.Status}}{{end}}  image: {{.Config.Image}}' "$c" 2>&1 || true
+    for h in hub.orkio.si relay.orkio.si api.anthropic.com platform.claude.com github.com; do
+      echo "$h: $(docker exec "$c" curl -4 -sS -o /dev/null -m 10 -w '%{http_code} %{time_total}s' "https://$h/" 2>&1 | tail -n 1)"
+    done
+    echo "-- people (signed in or not, nothing else)"
+    docker exec "$c" sh -c 'cd "${PASEO_HOME:-$HOME/.paseo}/orkio/people" 2>/dev/null || exit 0
+      for p in */; do [ -d "$p" ] || continue
+        c=no; [ -s "$p/claude-token" ] && c=yes; g=no; [ -d "$p/gh" ] && g=yes
+        echo "${p%/} claude:$c github:$g"; done' 2>&1 || true
+    echo "-- daemon warnings and errors (last 30)"
+    docker exec "$c" sh -c 'tail -n 5000 "${PASEO_HOME:-$HOME/.paseo}/daemon.log" 2>/dev/null' |
+      jq -rc 'select(.level >= 40) | [((.time / 1000) | floor | todate), .level, .msg, (.err.message // .cwd // "")] | @tsv' 2>/dev/null |
+      tail -n 30 || true
+  done
+}
+if [ "$verb" = doctor ]; then do_doctor; exit 0; fi
+
+do_backup() {
+  local id home ws root; id=$(box_id); exists "$id" || fail "unknown_box"
+  if has_disk "$id"; then
+    local m; m=$(disk_mnt "$id")
+    mountpoint -q "$m" || fail "disk_not_mounted"
+    log "backup $id"
+    # The same paths as a volume box's archive (orkio-<id>-home/_data …), so restoring stays one recipe
+    # (box-backup.sh): only the place they are unpacked to differs.
+    { nice -n 19 ionice -c3 tar -C "$m" --numeric-owner --warning=no-file-changed --ignore-failed-read \
+        --exclude=node_modules --exclude=.cache --exclude=.npm \
+        --transform "s#^home#orkio-$id-home/_data#S;s#^workspace#orkio-$id-workspace/_data#S" -cf - \
+        home workspace || [ $? -eq 1 ]; } | nice -n 19 gzip -1
+    return
+  fi
+  home=$(docker volume inspect -f '{{.Mountpoint}}' "orkio-$id-home" 2>/dev/null) || fail "no_volume"
+  ws=$(docker volume inspect -f '{{.Mountpoint}}' "orkio-$id-workspace" 2>/dev/null) || fail "no_volume"
+  root=$(dirname "$(dirname "$home")")
+  [ "$(dirname "$(dirname "$ws")")" = "$root" ] || fail "volume_layout"
+  log "backup $id"
+  # tar 1 = a file changed while being read (the box keeps running); only 2 is fatal.
+  { nice -n 19 ionice -c3 tar -C "$root" --numeric-owner --warning=no-file-changed --ignore-failed-read \
+      --exclude=node_modules --exclude=.cache --exclude=.npm -cf - \
+      "orkio-$id-home/_data" "orkio-$id-workspace/_data" || [ $? -eq 1 ]; } | nice -n 19 gzip -1
+}
+if [ "$verb" = backup ]; then do_backup; exit 0; fi
+
+# Sunucu 2'nin yayını kutu imajını buraya iter (self-host: imaj yalnız Sunucu 2'de derlenir). docker load
+# katman özetlerini kendisi doğrular; burada yalnız adına bakılır ve başka adla gelen her şey geri silinir.
+set_conf() {  # $1=anahtar $2=değer: yapılandırmayı yerinde, kilit altında günceller
+  local tmp; tmp=$(mktemp "$CONF.XXXXXX")
+  { grep -v -E "^$1=" "$CONF" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } > "$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$CONF"
+}
+do_load_image() {
+  local out loaded=() image line bad=0
+  out=$(docker load 2>&1) || fail "load_failed"
+  while read -r line; do
+    case "$line" in "Loaded image: "*) loaded+=("${line#Loaded image: }");; esac
+  done <<<"$out"
+  [ "${#loaded[@]}" -eq 1 ] || bad=1
+  image=${loaded[0]:-}
+  [[ "$image" =~ ^orkio-box:[0-9][0-9.]*-[0-9a-f]{7,40}$ ]] || bad=1
+  if [ "$bad" = 1 ]; then
+    for line in "${loaded[@]}"; do docker rmi -f "$line" >/dev/null 2>&1 || true; done
+    fail "not_a_box_image"
+  fi
+  exec 9>"$LOCK"; flock -w 120 9 || fail "busy"
+  set_conf BOX_IMAGE "$image"
+  log "load-image $image"
+  jq -cn --arg image "$image" '{ok:true,image:$image}'
+}
+if [ "$verb" = load-image ]; then do_load_image; exit 0; fi
+
+do_self_update() {
+  local tmp; tmp=$(mktemp "$(dirname "$SELF")/.orkio-node.XXXXXX")
+  head -c 262144 > "$tmp"
+  if ! head -1 "$tmp" | grep -qx '#!/usr/bin/env bash' || ! grep -q '^# orkio-node — ' "$tmp" || ! bash -n "$tmp"; then
+    rm -f "$tmp"; fail "invalid_script"
+  fi
+  chmod 755 "$tmp"; mv "$tmp" "$SELF"
+  log "self-update $(sha256sum "$SELF" | cut -c1-12)"
+  jq -cn '{ok:true}'
+}
+if [ "$verb" = self-update ]; then do_self_update; exit 0; fi
+
+# Mevcut kutuyu güncel yapılandırmaya taşır: aynı kimlik, boyut, ağ, relay ve Hub; yeni imaj ve anahtarlar.
+do_upgrade() {
+  local id d compose mem cpus subnet base relay hub
+  id=$(box_id); exists "$id" || fail "unknown_box"; d=$(dir_of "$id"); compose="$d/docker-compose.yml"
+  mem=$(jq -r .memoryMb "$d/box.json"); cpus=$(jq -r .cpus "$d/box.json"); subnet=$(jq -r .subnet "$d/box.json")
+  base=${subnet%/*}
+  relay=$(awk '/PASEO_RELAY_ENDPOINT:/ {print $2; exit}' "$compose")
+  hub=$(awk '/PASEO_HUB_URL:/ {print $2; exit}' "$compose")
+  [[ "$relay" =~ ^[a-z0-9.-]+:[0-9]+$ ]] && [[ "$hub" =~ ^https://[a-z0-9.-]+$ ]] || fail "unreadable_compose"
+  local was; was=$(state_of "$id"); was=${was% *}
+  fw_host || fail "firewall_failed"
+  # The layout stays what it was: a box still on volumes moves only with migrate-disk.
+  if has_disk "$id"; then disk_mount "$id" || fail "disk_mount_failed"; fi
+  cp -a "$compose" "$compose.bak-$(date +%Y%m%d%H%M%S)"
+  write_compose "$id" "$mem" "$cpus" "$base" "$relay" "$hub"
+  if [ "$was" = running ]; then
+    (cd "$d" && docker compose up -d >/dev/null 2>&1) || fail "up_failed"
+    wait_healthy "$id" || fail "not_healthy"
+  else
+    # A stopped box (subscription ended) stays stopped; it starts on the new image when renewed.
+    (cd "$d" && docker compose up --no-start >/dev/null 2>&1) || fail "create_failed"
+  fi
+  log "upgrade $id image=$BOX_IMAGE access=${ACCESS_PUBLIC_KEY:+on} require=$REQUIRE_RELAY_CREDENTIAL"
+  jq -cn --arg id "$id" --arg image "$BOX_IMAGE" '{ok:true,id:$id,image:$image}'
+}
+
+# A box made before disk images (named volumes) onto its own image. Only ever run by the operator. The
+# volumes are only read: on any failure the box goes back to them as it was, and they stay after
+# success too, until drop-volumes. What the box wrote on the image before a failed health check is lost
+# with the rollback (the image itself stays, unaccounted, and a retry copies over it).
+do_migrate_disk() {
+  local id d compose mem cpus subnet relay hub gb was v src m bak used=0
+  id=$(box_id); exists "$id" || fail "unknown_box"; d=$(dir_of "$id"); compose="$d/docker-compose.yml"
+  if has_disk "$id"; then jq -cn --arg id "$id" '{ok:true,id:$id,migrated:false,reason:"already_on_disk"}'; return; fi
+  command -v rsync >/dev/null || fail "rsync_missing"
+  mem=$(jq -r .memoryMb "$d/box.json"); cpus=$(jq -r .cpus "$d/box.json"); subnet=$(jq -r .subnet "$d/box.json")
+  relay=$(awk '/PASEO_RELAY_ENDPOINT:/ {print $2; exit}' "$compose")
+  hub=$(awk '/PASEO_HUB_URL:/ {print $2; exit}' "$compose")
+  [[ "$relay" =~ ^[a-z0-9.-]+:[0-9]+$ ]] && [[ "$hub" =~ ^https://[a-z0-9.-]+$ ]] || fail "unreadable_compose"
+  gb=$(valid_disk); [ -n "$gb" ] || gb=$(default_disk_gb "$mem")
+  local -A srcs=()
+  for v in $DISK_DIRS; do
+    src=$(docker volume inspect -f '{{.Mountpoint}}' "orkio-$id-$v" 2>/dev/null) || fail "no_volume"
+    srcs[$v]=$src
+    used=$(( used + $(du -sk "$src" | cut -f1) ))
+  done
+  # The files plus a tenth and a gigabyte of room, or the box would start full.
+  [ $(( used * 11 / 10 / 1048576 + 1 )) -lt "$gb" ] || fail "disk_too_small:$(( used / 1048576 + 1 ))GB_used"
+  disk_room "$gb" || fail "no_capacity_disk"
+  fw_host || fail "firewall_failed"
+  was=$(state_of "$id"); was=${was% *}
+  bak="$compose.bak-volumes-$(date +%Y%m%d%H%M%S)"
+  cp -a "$compose" "$bak"
+  log "migrate-disk $id start ${gb}GB (${used}KB used, was $was)"
+
+  local step=""
+  rollback() {
+    log "migrate-disk $id failed at $step: back to volumes"
+    set_box "$id" 'del(.diskGb)' || true
+    cp -a "$bak" "$compose"
+    if [ "$was" = running ]; then (cd "$d" && docker compose up -d >/dev/null 2>&1) || true
+    else (cd "$d" && docker compose up --no-start >/dev/null 2>&1) || true; fi
+    fail "migrate_failed:$step"
+  }
+  step=stop; (cd "$d" && docker compose stop >/dev/null 2>&1) || rollback
+  step=disk; { disk_ensure "$id" "$gb" && disk_grow "$id" "$gb"; } || rollback
+  m=$(disk_mnt "$id")
+  for v in $DISK_DIRS; do
+    step="copy_$v"
+    rsync -aHAX --numeric-ids --delete "${srcs[$v]}/" "$m/$v/" >/dev/null 2>&1 || rollback
+  done
+  touch "$m/.seeded"
+  step=compose
+  set_box "$id" --argjson g "$gb" '.diskGb=$g' || rollback
+  write_compose "$id" "$mem" "$cpus" "${subnet%/*}" "$relay" "$hub" || rollback
+  if [ "$was" = running ]; then
+    step=up; (cd "$d" && docker compose up -d >/dev/null 2>&1) || rollback
+    step=health; wait_healthy "$id" || rollback
+  else
+    step=create; (cd "$d" && docker compose up --no-start >/dev/null 2>&1) || rollback
+  fi
+  log "migrate-disk $id done ${gb}GB"
+  jq -cn --arg id "$id" --argjson g "$gb" --arg st "$(state_of "$id")" \
+    '{ok:true,id:$id,migrated:true,diskGb:$g,state:$st,oldVolumesKept:true}'
+}
+
+# The old volumes of a migrated box, once it runs well on its image. Refuses while anything still
+# uses them.
+do_drop_volumes() {
+  local id d v used; id=$(box_id); exists "$id" || fail "unknown_box"; d=$(dir_of "$id")
+  has_disk "$id" || fail "not_migrated"
+  grep -q "orkio-$id-home" "$d/docker-compose.yml" && fail "compose_uses_volumes"
+  used=$(docker ps -a --filter "volume=orkio-$id-home" --filter "volume=orkio-$id-workspace" \
+    --filter "volume=orkio-$id-tmp" -q 2>/dev/null)
+  [ -z "$used" ] || fail "volumes_in_use"
+  for v in $DISK_DIRS; do docker volume rm "orkio-$id-$v" >/dev/null 2>&1 || true; done
+  log "drop-volumes $id"
+  jq -cn --arg id "$id" '{ok:true,id:$id}'
+}
+
+# At boot, before Docker (orkio-node-boot.service): every box's image mounted and the host closed to
+# the boxes before any box starts. One box failing to mount doesn't stop the others.
+do_boot() {
+  local f id bad=""
+  fw_host || bad="firewall"
+  for f in "$BOXES_DIR"/*/box.json; do
+    [ -f "$f" ] || continue
+    id=$(jq -r .id "$f")
+    has_disk "$id" || continue
+    disk_mount "$id" || { log "boot: mount $id failed"; bad="$bad mount:$id"; }
+  done
+  log "boot ${bad:-ok}"
+  [ -z "$bad" ] || fail "boot_incomplete:${bad# }"
+  jq -cn '{ok:true}'
+}
+
+do_setup() {
+  cat > "$BOOT_UNIT.new" <<UNIT
+[Unit]
+Description=Orkio boxes: mount their disk images and close the host to them, before Docker
+After=local-fs.target network-pre.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SELF boot
+
+[Install]
+WantedBy=multi-user.target docker.service
+UNIT
+  chmod 644 "$BOOT_UNIT.new"; mv "$BOOT_UNIT.new" "$BOOT_UNIT"
+  systemctl daemon-reload && systemctl enable "$(basename "$BOOT_UNIT")" >/dev/null 2>&1 || fail "unit_failed"
+  log "setup"
+  do_boot
+}
+
+mkdir -p "$BOXES_DIR"; chmod 700 "$BOXES_DIR"
+exec 9>"$LOCK"; flock -w 120 9 || fail "busy"
+case "$verb" in
+  # No room until the box image is here (a self-host server before its first load-image).
+  # `image`: what this server runs new boxes on; Sunucu 2 sends a newer one when they differ.
+  capacity) docker image inspect "$BOX_IMAGE" >/dev/null 2>&1 || CAPACITY_MB=0
+    server=$(server_facts 2>/dev/null) || server=null
+    dcap=$(disk_capacity_gb 2>/dev/null) || dcap=""
+    jq -cn --argjson t "$CAPACITY_MB" --argjson u "$(box_limits_mb)" --argjson n "$(ls -1d "$BOXES_DIR"/*/ 2>/dev/null | wc -l)" --arg image "$BOX_IMAGE" --argjson server "${server:-null}" \
+      --argjson dt "${dcap:-null}" --argjson du "$(box_disks_gb)" \
+      '{ok:true,totalMb:$t,usedMb:$u,boxes:$n,image:$image,server:$server,diskTotalGb:$dt,diskUsedGb:$du}' ;;
+  status) do_status ;;
+  create) do_create ;;
+  start|stop) do_power "$verb" ;;
+  resize) do_resize ;;
+  delete) do_delete ;;
+  upgrade) do_upgrade ;;
+  migrate-disk) do_migrate_disk ;;
+  drop-volumes) do_drop_volumes ;;
+  boot) do_boot ;;
+  setup) do_setup ;;
+esac
