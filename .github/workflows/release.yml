@@ -24,10 +24,10 @@ jobs:
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
             -czf "dist/orkio-selfhost-$v.tar.gz" "orkio-selfhost-$v"
           cp selfhost.sh dist/selfhost.sh
-          # The box manager and the orkio command on their own too: an installed server takes an update
-          # only as these two files with the signed sums that name them (orkio-node self-update).
-          cp orkio-node orkio dist/
-          (cd dist && sha256sum "orkio-selfhost-$v.tar.gz" selfhost.sh orkio-node orkio > SHA256SUMS)
+          # The box manager, the orkio command and the box firewall on their own too: an installed server
+          # takes an update only as these files with the signed sums that name them (orkio-node self-update).
+          cp orkio-node orkio fw-boxes.sh dist/
+          (cd dist && sha256sum "orkio-selfhost-$v.tar.gz" selfhost.sh orkio-node orkio fw-boxes.sh > SHA256SUMS)
       - name: Sign
         env:
           ORKIO_RELEASE_KEY: ${{ secrets.ORKIO_RELEASE_KEY }}

@@ -10,7 +10,7 @@
 #   those addresses is opened.
 # - IPv6 is off on the bridges.
 # fw-boxes.service runs it BEFORE Docker, fw-boxes-post.service AFTER (install-selfhost.sh sets both up).
-# Usage: fw-boxes.sh [apply|off|status]
+# Usage: fw-boxes.sh [apply|check|off|status]   (check: reads the rules back and says whether they hold)
 set -u
 CONF=/etc/orkio-node.conf
 DNS_ALLOW=""
@@ -32,41 +32,68 @@ swap() { # ipt, parent chain, our chain, fill function: the new chain is built, 
 }
 service_ips() { local h; for h in $SERVICES; do getent ahostsv4 "$h" | awk '{print $1}'; done | sort -u; }
 
+# Adds one rule to the chain being built. A rule that cannot be added marks the whole build as failed:
+# a firewall with a rule missing is not put in place of the one that works.
+rule() { $ipt -A "$c" "$@" || { echo "fw-boxes: $ipt could not add: $*" >&2; failed=1; }; }
 fill_in() { # bridge -> the host itself: only replies to connections the box opened
-  local ipt=$1 c=$2
-  $ipt -A "$c" -i "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-  $ipt -A "$c" -i "$CUST" -j DROP
+  local ipt=$1 c=$2 failed=0
+  rule -i "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  rule -i "$CUST" -j DROP
+  [ "$failed" = 0 ]
 }
 fill_fwd() {
-  local ipt=$1 c=$2 ip
+  local ipt=$1 c=$2 failed=0 ip
   if [ "$ipt" = ip6tables ]; then
-    $ipt -A "$c" -o "$CUST" -j DROP; $ipt -A "$c" -i "$CUST" -j DROP
-    return 0
+    rule -o "$CUST" -j DROP; rule -i "$CUST" -j DROP
+    [ "$failed" = 0 ]; return
   fi
   # inbound: no new connections from outside into a box
-  $ipt -A "$c" -o "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-  $ipt -A "$c" -o "$CUST" -j DROP
-  $ipt -A "$c" -i "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-  $ipt -A "$c" -i "$CUST" ! -o "$IF" -j DROP
+  rule -o "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  rule -o "$CUST" -j DROP
+  rule -i "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  rule -i "$CUST" ! -o "$IF" -j DROP
   for ip in $DNS_ALLOW; do
-    $ipt -A "$c" -i "$CUST" -d "$ip" -p udp --dport 53 -j RETURN
-    $ipt -A "$c" -i "$CUST" -d "$ip" -p tcp --dport 53 -j RETURN
+    rule -i "$CUST" -d "$ip" -p udp --dport 53 -j RETURN
+    rule -i "$CUST" -d "$ip" -p tcp --dport 53 -j RETURN
   done
-  $ipt -A "$c" -i "$CUST" -d "$PRIV" -j DROP
+  # One rule per private range: iptables expands the comma-separated list itself.
+  rule -i "$CUST" -d "$PRIV" -j DROP
   for ip in $(service_ips); do
-    $ipt -A "$c" -i "$CUST" -d "$ip" -p tcp --dport 443 -j RETURN
-    $ipt -A "$c" -i "$CUST" -d "$ip" -j DROP
+    rule -i "$CUST" -d "$ip" -p tcp --dport 443 -j RETURN
+    rule -i "$CUST" -d "$ip" -j DROP
   done
-  $ipt -A "$c" -i "$CUST" -p tcp --dport 25 -j DROP
-  $ipt -A "$c" -i "$CUST" -o "$IF" -j RETURN
-  $ipt -A "$c" -i "$CUST" -j DROP
+  rule -i "$CUST" -p tcp --dport 25 -j DROP
+  rule -i "$CUST" -o "$IF" -j RETURN
+  rule -i "$CUST" -j DROP
+  [ "$failed" = 0 ]
+}
+# What must be true after apply, read back from the kernel's own list rather than assumed: every
+# private range has its DROP for the box bridges, and both chains are reached from their parent.
+verify() {
+  local range missing=0 ipt
+  for range in ${PRIV//,/ }; do
+    iptables -C ORKIO-BOXES-FWD -i "$CUST" -d "$range" -j DROP 2>/dev/null ||
+      { echo "fw-boxes: no DROP for $range" >&2; missing=1; }
+  done
+  for ipt in iptables ip6tables; do
+    $ipt -C INPUT -j ORKIO-BOXES-IN 2>/dev/null ||
+      { echo "fw-boxes: $ipt INPUT does not go through ORKIO-BOXES-IN" >&2; missing=1; }
+    $ipt -C DOCKER-USER -j ORKIO-BOXES-FWD 2>/dev/null ||
+      { echo "fw-boxes: $ipt DOCKER-USER does not go through ORKIO-BOXES-FWD" >&2; missing=1; }
+  done
+  iptables -C ORKIO-BOXES-IN -i "$CUST" -j DROP 2>/dev/null ||
+    { echo "fw-boxes: boxes are not closed to this server" >&2; missing=1; }
+  [ "$missing" = 0 ]
 }
 case "${1:-apply}" in
   apply)
     for ipt in iptables ip6tables; do
       swap $ipt INPUT ORKIO-BOXES-IN fill_in || exit 1
       swap $ipt DOCKER-USER ORKIO-BOXES-FWD fill_fwd || exit 1
-    done ;;
+    done
+    verify || { echo "fw-boxes: the rules are not all in place" >&2; exit 1; } ;;
+  check)
+    if verify; then echo "ok: boxes are closed to this server, to each other and to private networks"; else exit 1; fi ;;
   off)
     for ipt in iptables ip6tables; do
       for pair in INPUT:ORKIO-BOXES-IN DOCKER-USER:ORKIO-BOXES-FWD; do
@@ -78,5 +105,5 @@ case "${1:-apply}" in
     for ipt in iptables ip6tables; do
       echo "== $ipt"; $ipt -L ORKIO-BOXES-IN -v -n --line-numbers; $ipt -L ORKIO-BOXES-FWD -v -n --line-numbers
     done ;;
-  *) echo "usage: $0 [apply|off|status]" >&2; exit 2 ;;
+  *) echo "usage: $0 [apply|check|off|status]" >&2; exit 2 ;;
 esac

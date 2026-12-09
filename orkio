@@ -177,6 +177,10 @@ cmd_status() {
     if [ "$state" = active ]; then row "$label" "$(good active)  $(muted "$unit.service")"
     else row "$label" "$(bad "$state")  $(muted "$unit.service")"; fi
   done
+  if [ -x /usr/local/sbin/fw-boxes.sh ]; then
+    if /usr/local/sbin/fw-boxes.sh check > /dev/null 2>&1; then row "Isolation" "$(good "rules in place")  $(muted "private networks, other boxes, this server")"
+    else row "Isolation" "$(bad "rules missing")  $(muted "sudo fw-boxes.sh check")"; fi
+  fi
   if iptables -C INPUT -j ORKIO-NODE-HOST 2>/dev/null; then row "Host rule" "$(good "boxes are closed to this server")"
   else row "Host rule" "$(bad missing)  $(muted "sudo orkio doctor")"; fi
   if [ -r "$CONF" ]; then

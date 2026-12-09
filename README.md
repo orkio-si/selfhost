@@ -37,17 +37,17 @@ Everything that runs on your server is in this repository. Each release is signe
 ## Install
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.1/selfhost.sh | sudo bash
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.2.0/selfhost.sh | sudo bash
 ```
 
-The starter is pinned to release `v1.1.1`. It downloads that release, checks Orkio's signature and the checksum, and only then runs the installer. If a check fails, nothing is installed.
+The starter is pinned to release `v1.2.0`. It downloads that release, checks Orkio's signature and the checksum, and only then runs the installer. If a check fails, nothing is installed.
 
 The installer asks for your install code, lists every change it is about to make, and asks before it makes any. Leave the code empty to install now and connect later with `sudo orkio connect`.
 
 The Orkio app gives you the same line with your code already in it:
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.1/selfhost.sh | sudo bash -s -- --token <install code>
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.2.0/selfhost.sh | sudo bash -s -- --token <install code>
 ```
 
 For a server that is being created, put that line with `--yes` in its cloud-init user data.
@@ -61,7 +61,7 @@ Every step uses tools Debian and Ubuntu already have. Steps 1 to 4 need no root,
 1. Download the release.
 
    ```
-   V=v1.1.1
+   V=v1.2.0
    R=https://github.com/orkio-si/selfhost/releases/download/$V
    curl -fsSLO "$R/orkio-selfhost-$V.tar.gz" -O "$R/SHA256SUMS" -O "$R/SHA256SUMS.sig"
    ```
@@ -141,7 +141,19 @@ echo '{"id":"<box id>"}' | sudo orkio-node backup > box.tar.gz
 echo '{"id":"<box id>"}' | sudo orkio-node logs
 ```
 
-The box firewall keeps a box away from the rest of your server and your network: a box cannot connect to the host itself, to another box or to a private address. It reaches the public internet, and Orkio's services on port 443.
+The box firewall keeps a box away from the rest of your server and your network: a box cannot connect to the host itself, to another box or to a private address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, link-local and cloud metadata at `169.254.0.0/16`). It cannot send mail on port 25. It reaches the public internet, and Orkio's services on port 443.
+
+You don't have to take that on trust. The firewall reads its own rules back from the kernel after applying them and fails loudly if one is missing, and you can ask it at any time:
+
+```
+sudo fw-boxes.sh check
+```
+
+To see it from the inside, try to reach your own network from the box. Each of these should fail:
+
+```
+sudo docker exec orkio-<box id> timeout 3 bash -c 'exec 3<>/dev/tcp/<a private address>/22' && echo OPEN || echo closed
+```
 
 The box itself runs as a container with a read-only root, every capability dropped and no new privileges, so the box image has no way onto the server around it.
 
@@ -195,9 +207,11 @@ It prints only to the terminal of an interactive sign-in, so `scp`, `sftp`, `rsy
 
 Updates arrive through the deploy key, and they are two different things.
 
-**The box manager** (`orkio-node`) runs as root, so your server takes a new one only as a release from this repository: the two files with the signed checksums that name them. It checks the signature against the release key in `/etc/orkio`, checks the files against the checksums, and refuses a release older than the one it runs. Anything else sent as an update is refused, so Orkio's deploy server alone cannot change what runs as root on your server. Each update is a release you can read here first.
+**The box manager** (`orkio-node`, with the `orkio` command and the box firewall) runs as root, so your server takes a new one only as a release from this repository: the files with the signed checksums that name them. It checks the signature against the release key in `/etc/orkio`, checks the files against the checksums, and refuses a release older than the one it runs. Anything else sent as an update is refused, on every self-host server, so Orkio's deploy server alone cannot change what runs as root on yours. A new firewall is applied and checked, and the previous one is put back if the new one does not hold. Each update is a release you can read here first.
 
-**The box image** is not signed yet. It is built by Orkio and runs only inside your team's box, as the confined container described above, not as root on your server. Signing it the same way is planned.
+**The box image** is not signed by the release key. Docker checks the image's layers against their digests when it is loaded, which shows the image arrived intact, not who built it. It is built by Orkio and runs only inside your team's box, as the confined container described above, not as root on your server. What it can reach from there is your box's own files and the public internet. Signing it is planned.
+
+A server installed before release `v1.1.0` has no release key and takes no box manager update until you run the current installer on it once.
 
 `orkio version` prints the release your server runs, and `/var/log/orkio-node.log` records each update.
 
@@ -217,7 +231,7 @@ If the installer stops, it says at which line and nothing is left half connected
 End self-host in the Orkio app first; Orkio then removes your box. After that:
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.1/selfhost.sh | sudo bash -s -- --uninstall
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.2.0/selfhost.sh | sudo bash -s -- --uninstall
 ```
 
 This removes the box manager, the `orkio` command and the welcome screen, the firewall rules, the systemd units, `/etc/orkio`, Orkio's two keys (also from the backups of `authorized_keys` it made), the box images and the log. Docker and your own files stay.

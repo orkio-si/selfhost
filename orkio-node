@@ -36,9 +36,11 @@
 #                                    boxes open on it, existing ones move with `upgrade`
 #   self-update                      a new version of orkio-node on stdin. On a server that holds Orkio's release
 #                                    key ($SIGNERS, every self-host install) it must be a signed release: a tar of
-#                                    orkio-node, SHA256SUMS and SHA256SUMS.sig (and optionally the orkio command),
+#                                    orkio-node, SHA256SUMS and SHA256SUMS.sig (and optionally the orkio command
+#                                    and fw-boxes.sh),
 #                                    accepted only if the signature is the release key's, the files match the
-#                                    signed sums and the release is not older than the installed one. Elsewhere
+#                                    signed sums and the release is not older than the installed one. A self-host
+#                                    server (SELFHOST=1) takes nothing else, with or without the key. Elsewhere
 #                                    (Orkio's own servers): the script itself, installed if it passes a syntax check
 #   doctor                           local only (root): a plain-text summary to send Orkio when something is
 #                                    wrong; version, server, firewall, box health, network from the box,
@@ -101,6 +103,7 @@ SELF=${ORKIO_NODE_SELF:-/usr/local/sbin/orkio-node}
 SIGNERS=${ORKIO_NODE_SIGNERS:-/etc/orkio/allowed_signers}
 RELEASE_FILE=${ORKIO_NODE_RELEASE:-/etc/orkio/release}
 CLI=${ORKIO_NODE_CLI:-/usr/local/bin/orkio}
+FW=${ORKIO_NODE_FW:-/usr/local/sbin/fw-boxes.sh}
 
 reply() { printf '%s\n' "$1"; }
 fail() { jq -cn --arg e "$1" '{ok:false,error:$e}' >&3; exit 1; }
@@ -718,6 +721,17 @@ signed_self_update() {  # $1 = the bundle
     bash -n "$dir/x/orkio"; then
     install -m 755 -o root -g root "$dir/x/orkio" "$CLI.new" && mv "$CLI.new" "$CLI"
   fi
+  # The box firewall too, when the signed sums name it: installed, applied, and put back if the new
+  # one does not hold (fw-boxes.sh apply reads its own rules back).
+  tar -xf "$1" -C "$dir/x" --no-same-owner --no-same-permissions fw-boxes.sh 2>/dev/null || true
+  if [ -f "$dir/x/fw-boxes.sh" ] && [ ! -L "$dir/x/fw-boxes.sh" ] && [ -x "$FW" ] &&
+    (cd "$dir/x" && grep -E '^[0-9a-f]{64}  fw-boxes\.sh$' SHA256SUMS | sha256sum -c --quiet - >/dev/null 2>&1) &&
+    bash -n "$dir/x/fw-boxes.sh" && ! cmp -s "$dir/x/fw-boxes.sh" "$FW"; then
+    cp -a "$FW" "$dir/fw-old"
+    install -m 755 -o root -g root "$dir/x/fw-boxes.sh" "$FW.new" && mv "$FW.new" "$FW"
+    if "$FW" apply >/dev/null 2>&1; then log "self-update firewall $(sha256sum "$FW" | cut -c1-12)"
+    else cp -a "$dir/fw-old" "$FW"; "$FW" apply >/dev/null 2>&1 || true; log "self-update firewall kept: the new one did not hold"; fi
+  fi
   chmod 755 "$dir/x/orkio-node"; mv "$dir/x/orkio-node" "$SELF"
   mkdir -p "$(dirname "$RELEASE_FILE")" && printf '%s\n' "$version" > "$RELEASE_FILE"
   log "self-update $version $(sha256sum "$SELF" | cut -c1-12) signed"
@@ -729,7 +743,10 @@ do_self_update() {
   # shellcheck disable=SC2064
   trap "rm -rf '$dir'" EXIT
   head -c 2097152 > "$dir/in"
-  if [ -s "$SIGNERS" ]; then
+  # A self-host server never takes an unsigned box manager, key or no key: one installed before
+  # signed releases has no key, and gets it by running the current installer once.
+  if [ -s "$SIGNERS" ] || [ "$SELFHOST" = 1 ]; then
+    [ -s "$SIGNERS" ] || fail "release_key_missing"
     signed_self_update "$dir/in" "$dir"
     return
   fi
