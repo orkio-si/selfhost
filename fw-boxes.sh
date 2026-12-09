@@ -1,13 +1,16 @@
 #!/bin/bash
-# fw-boxes.sh — self-host sunucusunda (müşterinin kendi sunucusu) Orkio kutularının yalıtımı. Sunucu 2'deki
-# fw-workers.sh'nin yalnız kutu (br-orkio+) kuralları; Paseo geliştirme köprüleri burada yok.
-# - Kutu köprüleri host'un kendisine (sshd, Docker, müşterinin servisleri) bağlanamaz.
-# - Kutular birbirine, diğer köprülere ve özel ağlara (müşterinin iç ağı dahil) ulaşamaz; yalnız public internet.
-# - Orkio servislerine (hub/relay.orkio.si, uygulama anında çözülür) yalnız 443; dışarıya SMTP (25) yok.
-# - DNS özel bir adresteyse (/etc/orkio-node.conf: DNS_ALLOW="10.0.0.2 …") yalnız o adreslerin 53'ü açılır.
-# - Köprülerde IPv6 kapalı.
-# fw-boxes.service Docker'dan ÖNCE, fw-boxes-post.service SONRA çalıştırır (install-selfhost.sh kurar).
-# Kullanım: fw-boxes.sh [apply|off|status]
+# fw-boxes.sh: keeps Orkio boxes apart on a self-hosted server (your own server). It only touches the
+# box bridges (br-orkio+).
+# - A box bridge cannot connect to the host itself (sshd, Docker, your own services).
+# - Boxes cannot reach each other, other bridges or private networks (your internal network included);
+#   only the public internet.
+# - Orkio's services (hub/relay.orkio.si, resolved when the rules are applied) on port 443 only; no
+#   outbound SMTP (25).
+# - When DNS sits on a private address (/etc/orkio-node.conf: DNS_ALLOW="10.0.0.2 …"), only port 53 of
+#   those addresses is opened.
+# - IPv6 is off on the bridges.
+# fw-boxes.service runs it BEFORE Docker, fw-boxes-post.service AFTER (install-selfhost.sh sets both up).
+# Usage: fw-boxes.sh [apply|off|status]
 set -u
 CONF=/etc/orkio-node.conf
 DNS_ALLOW=""
@@ -17,11 +20,11 @@ CUST=br-orkio+
 PRIV=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16,127.0.0.0/8,0.0.0.0/8,224.0.0.0/3
 SERVICES="hub.orkio.si relay.orkio.si"
 
-swap() { # ipt, ana zincir, bizim zincir, doldurma fonksiyonu: yeni zincir kurulur, sonra eskisinin yerine geçer
+swap() { # ipt, parent chain, our chain, fill function: the new chain is built, then takes the old one's place
   local ipt=$1 parent=$2 name=$3 fill=$4 tmp="$3-NEW"
   $ipt -N "$parent" 2>/dev/null || true
   $ipt -D "$parent" -j "$tmp" 2>/dev/null; $ipt -F "$tmp" 2>/dev/null; $ipt -X "$tmp" 2>/dev/null
-  $ipt -N "$tmp" && $fill "$ipt" "$tmp" || { echo "$ipt $tmp kurulamadi" >&2; return 1; }
+  $ipt -N "$tmp" && $fill "$ipt" "$tmp" || { echo "$ipt $tmp could not be set up" >&2; return 1; }
   $ipt -I "$parent" 1 -j "$tmp"
   while $ipt -D "$parent" -j "$name" 2>/dev/null; do :; done
   $ipt -F "$name" 2>/dev/null; $ipt -X "$name" 2>/dev/null
@@ -29,7 +32,7 @@ swap() { # ipt, ana zincir, bizim zincir, doldurma fonksiyonu: yeni zincir kurul
 }
 service_ips() { local h; for h in $SERVICES; do getent ahostsv4 "$h" | awk '{print $1}'; done | sort -u; }
 
-fill_in() { # köprü -> host'un kendisi: yalnız kutunun açtığı bağlantıların yanıtı
+fill_in() { # bridge -> the host itself: only replies to connections the box opened
   local ipt=$1 c=$2
   $ipt -A "$c" -i "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   $ipt -A "$c" -i "$CUST" -j DROP
@@ -40,7 +43,7 @@ fill_fwd() {
     $ipt -A "$c" -o "$CUST" -j DROP; $ipt -A "$c" -i "$CUST" -j DROP
     return 0
   fi
-  # gelen: dışarıdan kutulara yeni bağlantı yok
+  # inbound: no new connections from outside into a box
   $ipt -A "$c" -o "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   $ipt -A "$c" -o "$CUST" -j DROP
   $ipt -A "$c" -i "$CUST" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
@@ -75,5 +78,5 @@ case "${1:-apply}" in
     for ipt in iptables ip6tables; do
       echo "== $ipt"; $ipt -L ORKIO-BOXES-IN -v -n --line-numbers; $ipt -L ORKIO-BOXES-FWD -v -n --line-numbers
     done ;;
-  *) echo "kullanim: $0 [apply|off|status]" >&2; exit 2 ;;
+  *) echo "usage: $0 [apply|off|status]" >&2; exit 2 ;;
 esac

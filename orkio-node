@@ -1,70 +1,77 @@
 #!/usr/bin/env bash
-# orkio-node — worker sunucusunda müşteri kutularının yaşam döngüsü (Orkio Hub kurulum servisinin tek kapısı).
+# orkio-node: the life cycle of Orkio boxes on a server (the one door Orkio's provisioning service has).
 #
-# Hub, bu sunucuya yalnız authorized_keys'teki zorunlu komutla gelir:
-#   from="<hub-ip>",command="/usr/local/sbin/orkio-node",no-pty,no-port-forwarding,... ssh-ed25519 … orkio-provisioner
-# Fiil SSH_ORIGINAL_COMMAND'dan (yerelde 1. argümandan), tüm girdiler stdin'den JSON gelir; argv'de sır yok.
-# Çıktı her zaman tek satır JSON: {"ok":true,...} ya da {"ok":false,"error":"..."}.
+# Orkio reaches this server only through the forced command in authorized_keys:
+#   from="<orkio-ip>",command="/usr/local/sbin/orkio-node",no-pty,no-port-forwarding,... ssh-ed25519 … orkio-provisioner
+# The verb comes from SSH_ORIGINAL_COMMAND (locally, from the first argument) and every input as JSON on
+# stdin; no secret is ever in argv.
+# The output is always one line of JSON: {"ok":true,...} or {"ok":false,"error":"..."}.
 #
-# Fiiller (idempotent):
+# Verbs (idempotent):
 #   capacity                         {totalMb, usedMb, boxes, image, server, diskTotalGb, diskUsedGb}: usedMb is
 #                                    the sum of box limits, diskUsedGb the sum of box disk images (their full size,
 #                                    not what is written); server is the machine's real use for the panel
 #                                    (self-host): memory, disk, load, OS, uptime (null if it can't be read)
 #   status   {id?}                   {boxes:[{id,state,health,memoryMb,cpus,diskGb?}]}
-#   create   {id,memoryMb,cpus,diskGb?,boxPassword,hubUrl,hubApiKey,relayEndpoint}  → kutuyu aç, Hub'a kaydet
-#                                    diskGb yoksa bellekten (GB başına 10 GB, en az 10)
+#   create   {id,memoryMb,cpus,diskGb?,boxPassword,hubUrl,hubApiKey,relayEndpoint}  → opens the box and
+#                                    registers it with Orkio; without diskGb the disk follows the memory
+#                                    (10 GB per GB, at least 10)
 #   start|stop {id}
-#   resize   {id,memoryMb,cpus,diskGb?}  canlı (docker update) + compose'a yazılır; disk yalnız büyür
-#   delete   {id,confirm:id}         konteyner + disk imajı + birimler + ağ silinir (geri alınamaz)
-#   stats    {id}                    {memUsedMb, memLimitMb, agents, cpuPercent}: anlık bellek, çalışan ajan süreci
-#                                    sayısı ve son 1 saniyedeki CPU (100 = bir çekirdek; kötüye kullanım izlemesi)
-#   logs     {id,lines?}             {container:[…], daemon:[…]}: konteyner çıktısının ve kutudaki daemon.log'un son
-#                                    satırları (varsayılan 200, en çok 500); salt okunur, kilit almaz
-#   backup   {id}                    home ve workspace birimlerinin tar.gz'si stdout'a: tek-JSON kuralının istisnası
-#                                    (hata yine JSON, çeken taraf arşivi doğrular). node_modules, .cache, .npm hariç;
-#                                    kutu çalışırken alınır, kilit almaz. Çeken: orkio/infra/backup/box-backup.sh
-#   upgrade  {id}                    compose'u güncel yapılandırmayla (BOX_IMAGE, erişim anahtarı) yeniden yazar,
-#                                    kutuyu yeniden oluşturur; birimler (dosyalar) korunur, çalışan ajanlar durur
-#   load-image                       stdin'den bir kutu imajı (docker save, gzip olabilir): yalnız
-#                                    orkio-box:<sürüm>-<commit> kabul edilir, BOX_IMAGE ona çevrilir; yeni kutular
-#                                    onunla açılır, mevcutlar `upgrade` ile geçer
-#   self-update                      stdin'den orkio-node'un yeni sürümü: sözdizimi denetiminden geçerse kurulur
-#   doctor                           yalnız yerelde (root): sorun olunca Orkio'ya gönderilecek düz metin özet;
-#                                    sürüm, sunucu, güvenlik duvarı, kutu sağlığı, kutudan ağ, kişi girişleri
-#                                    (yalnız var/yok), daemon uyarıları. Sır ve kod içermez.
-#   setup                            yalnız yerelde: orkio-node-boot.service'i kurar (Docker'dan önce disk
-#                                    imajlarını bağlar, host'u kutulara kapatır) ve hemen bir kez çalıştırır
-#   boot                             yalnız yerelde (servis çağırır): disk imajlarını bağla + host kuralı
-#   migrate-disk <id> [diskGb]       yalnız yerelde: birimli (eski) kutuyu kendi disk imajına taşır. Kutu durur,
-#                                    birimler imaja kopyalanır (rsync), compose yeniden yazılır, kutu eski
-#                                    durumuna döner. Eski birimler silinmez; hata olursa kutu birimlerine döner.
-#   drop-volumes <id>                yalnız yerelde: taşınmış kutunun artık kullanılmayan eski birimlerini siler
+#   resize   {id,memoryMb,cpus,diskGb?}  live (docker update) and written to the compose file; a disk only grows
+#   delete   {id,confirm:id}         removes the container, disk image, volumes and network (cannot be undone)
+#   stats    {id}                    {memUsedMb, memLimitMb, agents, cpuPercent}: memory right now, the number
+#                                    of running agent processes and CPU over the last second (100 = one core)
+#   logs     {id,lines?}             {container:[…], daemon:[…]}: the last lines of the container's output and
+#                                    of the box's daemon.log (200 by default, 500 at most); read-only, no lock
+#   backup   {id}                    a tar.gz of the home and workspace volumes on stdout: the one exception
+#                                    to the single-JSON rule (an error is still JSON; the caller checks the
+#                                    archive). Leaves out node_modules, .cache and .npm; taken while the box
+#                                    runs, no lock.
+#   upgrade  {id}                    rewrites the compose file with the current configuration (BOX_IMAGE,
+#                                    access key) and recreates the box; its volumes (files) stay, running
+#                                    agents stop
+#   load-image                       a box image on stdin (docker save, may be gzipped): only
+#                                    orkio-box:<version>-<commit> is accepted and BOX_IMAGE is set to it; new
+#                                    boxes open on it, existing ones move with `upgrade`
+#   self-update                      a new version of orkio-node on stdin: installed if it passes a syntax check
+#   doctor                           local only (root): a plain-text summary to send Orkio when something is
+#                                    wrong; version, server, firewall, box health, network from the box,
+#                                    people's sign-ins (present or not, nothing more), daemon warnings. It
+#                                    contains no secrets and no code.
+#   setup                            local only: installs orkio-node-boot.service (before Docker, mounts the
+#                                    disk images and closes the host to the boxes) and runs it once now
+#   boot                             local only (the service calls it): mount the disk images + the host rule
+#   migrate-disk <id> [diskGb]       local only: moves an older box on volumes onto its own disk image. The
+#                                    box stops, the volumes are copied into the image (rsync), the compose
+#                                    file is rewritten and the box returns to the state it was in. The old
+#                                    volumes are kept; on an error the box goes back to them.
+#   drop-volumes <id>                local only: removes the old, no longer used volumes of a moved box
 #
-# Disk: her kutunun kendi ext4 imajı ($BOXES_DIR/<id>/disk.img, seyrek dosya), host'ta loop ile
-# $BOXES_DIR/<id>/disk'e bağlanır; içindeki home, workspace ve tmp alt klasörleri kutuya bind edilir
-# (lost+found kutuya girmez; Docker'ın subpath özelliği gerekmez). Bind kaynakları create_host_path:false:
-# imaj bağlı değilken Docker kutuyu açmaz, kök diske yazmaz. Bağlama açılışta orkio-node-boot.service'le
-# (Docker'dan önce) gelir. Kutuların host'un kendi adreslerine (genel IP dahil, ör. SSH) erişimi
-# INPUT'taki ORKIO-NODE-HOST zinciriyle kapalıdır; zincir boot'ta ve her create/start/upgrade'de yeniden kurulur.
+# Disk: each box has its own ext4 image ($BOXES_DIR/<id>/disk.img, a sparse file), loop-mounted on the
+# host at $BOXES_DIR/<id>/disk; its home, workspace and tmp subfolders are bind-mounted into the box
+# (lost+found stays out; Docker's subpath feature is not needed). The bind sources are
+# create_host_path:false: while the image is not mounted Docker will not start the box, and nothing is
+# written to the root disk. The mount comes at boot from orkio-node-boot.service (before Docker). Boxes
+# are closed to the host's own addresses (its public IP included, e.g. SSH) by the ORKIO-NODE-HOST chain
+# in INPUT; the chain is rebuilt at boot and on every create/start/upgrade.
 #
-# İki anahtar, iki rol (self-host: müşterinin sunucusu, ORKIO.md):
-#   command="/usr/local/sbin/orkio-node"           Hub'ın kurulum servisi: yukarıdaki kutu fiilleri
-#                                                  (self-host'ta backup ve logs reddedilir: SELFHOST=1)
-#   command="/usr/local/sbin/orkio-node --deploy"  Sunucu 2'nin yayını: yalnız capacity, status, load-image,
-#                                                  self-update (kutulara dokunamaz)
-# Yerelde (root, SSH_ORIGINAL_COMMAND yok) her fiil çalışır; self-host'ta müşteri kendi kutusunun
-# yedeğini ve loglarını böyle alır.
+# Two keys, two roles (self-host: your own server):
+#   command="/usr/local/sbin/orkio-node"           Orkio's provisioning service: the box verbs above
+#                                                  (backup and logs are refused on self-host: SELFHOST=1)
+#   command="/usr/local/sbin/orkio-node --deploy"  Orkio's deploy server: capacity, status, load-image and
+#                                                  self-update only (it cannot touch a box)
+# Locally (root, no SSH_ORIGINAL_COMMAND) every verb works; on self-host that is how you take your own
+# box's backup and logs.
 #
-# Yapılandırma /etc/orkio-node.conf:  CAPACITY_MB=…  BOX_IMAGE=orkio-box:<sürüm>  SUBNET_POOL=172.20  BOXES_DIR=/opt/orkio-boxes
-#   ACCESS_PUBLIC_KEY=<Hub /api/orkio/access-key>  REQUIRE_RELAY_CREDENTIAL=0|1  (kişiye özel kutu anahtarları)
-#   DISK_CAPACITY_GB=… (kutu disk imajlarının toplamı için üst sınır; yoksa $BOXES_DIR diskinin %85'i)
+# Configuration, /etc/orkio-node.conf:  CAPACITY_MB=…  BOX_IMAGE=orkio-box:<version>  SUBNET_POOL=172.20  BOXES_DIR=/opt/orkio-boxes
+#   ACCESS_PUBLIC_KEY=<Orkio's /api/orkio/access-key>  REQUIRE_RELAY_CREDENTIAL=0|1  (per-person box keys)
+#   DISK_CAPACITY_GB=… (ceiling for the sum of box disk images; 85% of $BOXES_DIR's disk when not set)
 set -euo pipefail
 umask 077
-# Hata JSON'u alt kabuklardan da (id=$(box_id) gibi) gerçek çıktıya ulaşsın diye ayrı tanımlayıcı.
+# A separate descriptor, so the error JSON reaches the real output from subshells too (like id=$(box_id)).
 exec 3>&1
 
-# ORKIO_NODE_CONF: yalnız yerel denemeler için (SSH'nin zorunlu komutu ortam değişkeni almaz).
+# ORKIO_NODE_CONF: for local trials only (SSH's forced command takes no environment variables).
 CONF=${ORKIO_NODE_CONF:-/etc/orkio-node.conf}
 [ -r "$CONF" ] && . "$CONF"
 CAPACITY_MB=${CAPACITY_MB:-0}
@@ -140,7 +147,7 @@ server_facts() {
     '{memTotalMb:$mt,memAvailableMb:$ma,diskTotalMb:$dt,diskFreeMb:$df,load1:$load,uptimeSec:$up,os:$os}'
 }
 
-box_limits_mb() {  # tanımlı tüm kutuların bellek sınırları toplamı (kapasite = sınır, gerçek kullanım değil)
+box_limits_mb() {  # the sum of every defined box's memory limit (capacity = limits, not real use)
   local total=0 f
   for f in "$BOXES_DIR"/*/box.json; do
     [ -f "$f" ] || continue
@@ -236,7 +243,7 @@ set_box() {  # $1=id, then jq arguments and filter: rewrites box.json atomically
 # --- The host itself: a box reaches nothing on this machine (sshd on the public IP, Docker, other
 # services), only the answers to what the host opened. Nothing a box needs lives here: Hub and the
 # relay are elsewhere, DNS goes through Docker's resolver in the box's own namespace. fw-workers.sh
-# (Sunucu 2) and fw-boxes.sh (self-host) guard the forwarding path; this chain is the host's own.
+# (Orkio's own servers) and fw-boxes.sh (self-host) guard the forwarding path; this chain is the host's own.
 HOST_CHAIN=ORKIO-NODE-HOST
 fw_host() {
   local ipt tmp="$HOST_CHAIN-NEW"
@@ -266,9 +273,9 @@ valid_size() {
   awk -v c="$cpus" 'BEGIN{exit !(c >= 0.25 && c <= 32)}' || fail "invalid_cpus"
 }
 
-free_subnet() {  # 172.20.0.0/16 içinde kullanılmayan ilk /28
+free_subnet() {  # the first unused /28 in 172.20.0.0/16
   local used n a b
-  # tek satıra, boşlukla ayrılmış: aşağıdaki " $used " eşleşmesi satır sonlarında kaçırmasın
+  # on one line, space-separated: so the " $used " match below does not miss at line ends
   used=$( { docker network ls -q | xargs -r docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null; cat "$BOXES_DIR"/*/box.json 2>/dev/null | jq -r '.subnet' 2>/dev/null || true; } | tr -s '[:space:]' ' ')
   for n in $(seq 0 4095); do
     a=$(( n / 16 )); b=$(( (n % 16) * 16 ))
@@ -278,7 +285,7 @@ free_subnet() {  # 172.20.0.0/16 içinde kullanılmayan ilk /28
   fail "no_subnet"
 }
 
-write_compose() {  # $1=id $2=memoryMb $3=cpus $4=subnet-tabanı(a.b.c) $5=relayEndpoint $6=hubUrl
+write_compose() {  # $1=id $2=memoryMb $3=cpus $4=subnet base (a.b.c) $5=relayEndpoint $6=hubUrl
   local id=$1 mem=$2 cpus=$3 base=$4 relay=$5 hub=$6 d; d=$(dir_of "$id")
   local gw="${base%.*}.$(( ${base##*.} + 1 ))" ip="${base%.*}.$(( ${base##*.} + 2 ))"
   # The home under its Orkio name, and under the old one for paths a box stored before
@@ -304,7 +311,7 @@ write_compose() {  # $1=id $2=memoryMb $3=cpus $4=subnet-tabanı(a.b.c) $5=relay
   tmp: { name: orkio-$id-tmp }"
   fi
   cat > "$d/docker-compose.yml.new" <<EOF
-# Orkio müşteri kutusu $id — orkio-node tarafından üretildi; elle düzenleme. Şablon: /opt/orkio-t1.
+# Orkio box $id: written by orkio-node; do not edit by hand.
 name: orkio-$id
 services:
   box:
@@ -328,7 +335,7 @@ services:
     shm_size: 128m
     ulimits: { nofile: { soft: 65536, hard: 65536 } }
     environment:
-      PASEO_PASSWORD: \${BOX_PASSWORD:?BOX_PASSWORD gerekli}
+      PASEO_PASSWORD: \${BOX_PASSWORD:?BOX_PASSWORD is required}
       PASEO_LISTEN: 0.0.0.0:6767
       PASEO_RELAY_ENABLED: "true"
       PASEO_RELAY_ENDPOINT: $relay
@@ -378,8 +385,9 @@ hub_daemon_id() {
   docker exec "$(container "$1")" paseo hub status --json 2>/dev/null | jq -r '(if type=="array" then .[0] else . end) | .daemon // .daemonId // empty' 2>/dev/null || true
 }
 
-# Yeni kutuda boş "klasör seç" ekranı yerine hazır bir başlangıç projesi: /workspace/my-first-project
-# (README'li git deposu, Paseo projesi + yerel çalışma alanı). Varsa dokunmaz; başarısızlık kutuyu düşürmez.
+# A ready starter project in a new box instead of an empty "pick a folder" screen:
+# /workspace/my-first-project (a git repository with a README, registered as a project with a local
+# workspace). Left alone when it is already there; a failure here does not fail the box.
 seed_starter_project() {
   local c; c=$(container "$1")
   docker exec "$c" test -e /workspace/my-first-project && return 0
@@ -426,14 +434,14 @@ do_create() {
   id=$(box_id); valid_size; mem=$(field memoryMb); cpus=$(field cpus)
   gb=$(valid_disk); [ -n "$gb" ] || gb=$(default_disk_gb "$mem")
   pw=$(field boxPassword); hub=$(field hubUrl); key=$(field hubApiKey); relay=$(field relayEndpoint)
-  [[ "$pw" =~ ^[A-Za-z0-9_-]{24,128}$ ]] || fail "invalid_password"  # .env ve compose değişkeni: yalnız base64url
+  [[ "$pw" =~ ^[A-Za-z0-9_-]{24,128}$ ]] || fail "invalid_password"  # a .env and compose variable: base64url only
   [[ "$hub" =~ ^https://[a-z0-9.-]+$ ]] || fail "invalid_hub_url"
   [[ "$relay" =~ ^[a-z0-9.-]+:[0-9]+$ ]] || fail "invalid_relay"
   d=$(dir_of "$id")
   fw_host || fail "firewall_failed"
   if ! exists "$id"; then
-    # köprü adı ilk 6 karakterden gelir (br-orkio-xxxxxx, 15 karakter sınırı); yarım kalmış bir önceki
-    # deneme (kendi klasörü) çakışma sayılmaz
+    # the bridge is named from the first 6 characters (br-orkio-xxxxxx, the 15 character limit); an
+    # earlier attempt left half done (its own folder) is not a clash
     local other
     for other in "$BOXES_DIR/${id:0:6}"*; do
       [ -e "$other" ] && [ "$other" != "$d" ] && fail "id_prefix_conflict"
@@ -541,7 +549,7 @@ do_delete() {
   jq -cn --arg id "$id" '{ok:true,id:$id,deleted:true}'
 }
 
-# Panel ve site menüsü için: bellek (cgroup, MB) ve ajan CLI süreçleri (claude/codex) sayısı. Kilit almaz.
+# For the panel: memory (cgroup, MB) and the number of agent CLI processes (claude/codex). Takes no lock.
 do_stats() {
   local id c pid cg cur max agents; id=$(box_id); exists "$id" || fail "unknown_box"; c=$(container "$id")
   pid=$(docker inspect -f '{{.State.Pid}}' "$c" 2>/dev/null || echo 0)
@@ -563,7 +571,7 @@ do_stats() {
 }
 if [ "$verb" = stats ]; then do_stats; exit 0; fi
 
-# Kutunun loguna dışarıdan başka yol yok; operatörün bir üyenin neden bir şey göremediğini anlaması için.
+# There is no other way to a box's log from outside; this is how an operator finds out why a member cannot see something.
 do_logs() {
   local id c lines; id=$(box_id); exists "$id" || fail "unknown_box"; c=$(container "$id")
   lines=$(field lines); [[ "$lines" =~ ^[0-9]{1,3}$ ]] || lines=200
@@ -577,7 +585,7 @@ do_logs() {
 }
 if [ "$verb" = logs ]; then do_logs; exit 0; fi
 
-do_doctor() {  # yerel root için: kutunun neden çalışmadığını birkaç saniyede gösterir
+do_doctor() {  # for local root: shows in a few seconds why a box is not working
   local d id c h
   echo "== orkio-node"; echo "image: $BOX_IMAGE  capacity: $CAPACITY_MB MB  selfhost: ${SELFHOST:-0}"
   echo "== server"; server_facts 2>/dev/null || echo "unreadable"
@@ -632,9 +640,10 @@ do_backup() {
 }
 if [ "$verb" = backup ]; then do_backup; exit 0; fi
 
-# Sunucu 2'nin yayını kutu imajını buraya iter (self-host: imaj yalnız Sunucu 2'de derlenir). docker load
-# katman özetlerini kendisi doğrular; burada yalnız adına bakılır ve başka adla gelen her şey geri silinir.
-set_conf() {  # $1=anahtar $2=değer: yapılandırmayı yerinde, kilit altında günceller
+# Orkio's deploy server sends the box image here (the image is only ever built by Orkio). docker load
+# checks the layer digests itself; here only the name is checked, and anything arriving under another
+# name is removed again.
+set_conf() {  # $1=key $2=value: updates the configuration in place, under the lock
   local tmp; tmp=$(mktemp "$CONF.XXXXXX")
   { grep -v -E "^$1=" "$CONF" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } > "$tmp"
   chmod 600 "$tmp"; mv "$tmp" "$CONF"
@@ -671,7 +680,7 @@ do_self_update() {
 }
 if [ "$verb" = self-update ]; then do_self_update; exit 0; fi
 
-# Mevcut kutuyu güncel yapılandırmaya taşır: aynı kimlik, boyut, ağ, relay ve Hub; yeni imaj ve anahtarlar.
+# Moves an existing box to the current configuration: same id, size, network, relay and hub; new image and keys.
 do_upgrade() {
   local id d compose mem cpus subnet base relay hub
   id=$(box_id); exists "$id" || fail "unknown_box"; d=$(dir_of "$id"); compose="$d/docker-compose.yml"
@@ -812,7 +821,7 @@ mkdir -p "$BOXES_DIR"; chmod 700 "$BOXES_DIR"
 exec 9>"$LOCK"; flock -w 120 9 || fail "busy"
 case "$verb" in
   # No room until the box image is here (a self-host server before its first load-image).
-  # `image`: what this server runs new boxes on; Sunucu 2 sends a newer one when they differ.
+  # `image`: what this server runs new boxes on; Orkio's deploy server sends a newer one when they differ.
   capacity) docker image inspect "$BOX_IMAGE" >/dev/null 2>&1 || CAPACITY_MB=0
     server=$(server_facts 2>/dev/null) || server=null
     dcap=$(disk_capacity_gb 2>/dev/null) || dcap=""

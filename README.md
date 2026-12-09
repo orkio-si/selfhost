@@ -1,5 +1,7 @@
 # Orkio self-host
 
+![Every release is built from public source, signed with Orkio's release key, and verified on your server before anything changes.](assets/verify.png)
+
 This connects a server of yours to your Orkio team. Your team's box (its code, chats and sign-ins) then runs on that server; Orkio runs the app, the team and the connection. You get the install code from the Orkio app, under **Connect your server**.
 
 Everything that runs on your server is in this repository. Each release is signed with Orkio's release key and carries GitHub's build attestation, so you can check what you run instead of trusting it.

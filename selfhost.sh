@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Orkio self-host v1.0.0: downloads Orkio's signed release from GitHub, checks it, then installs.
+# Orkio self-host v1.0.1: downloads Orkio's signed release from GitHub, checks it, then installs.
 #
-#   curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.0.0/selfhost.sh | sudo bash -s -- --token <code>
+#   curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.0.1/selfhost.sh | sudo bash -s -- --token <code>
 #
 # It checks SHA256SUMS against Orkio's release key below (ssh-keygen -Y verify) and the tarball against
 # SHA256SUMS, shows every change it will make, and asks before making them. To do each step by hand
 # instead: https://github.com/orkio-si/selfhost#verify
 set -euo pipefail
-VERSION=v1.0.0
+VERSION=v1.0.1
 RELEASE=https://github.com/orkio-si/selfhost/releases/download/$VERSION
 # Orkio's release key; the same line is at https://orkio.si/keys and in the Orkio app.
 SIGNER='release@orkio.si namespaces="orkio-selfhost" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE+vEsK/x19fk4l82Mhb/tHq8m0K5Iailmmb6k+rNVYg'

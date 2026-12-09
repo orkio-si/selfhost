@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
-# install-selfhost.sh — müşterinin kendi sunucusunu Orkio self-host worker'ı yapar (root olarak, o sunucuda).
+# install-selfhost.sh: connects your own server to your Orkio team as its self-host server (run as root,
+# on that server).
 #
-#   curl -fsSL https://orkio.si/selfhost.sh | sudo bash -s -- --token <kayıt kodu>     (panel → Self-host)
-#   ./install-selfhost.sh --token <kod> [--capacity <MB>] [--subnet 172.20] [--dns-allow "10.0.0.2 …"] [--yes]
-#   ./install-selfhost.sh --plan          sunucuda neyi değiştireceğini listeler, hiçbir şeye dokunmaz
+#   ./install-selfhost.sh --token <install code> [--capacity <MB>] [--subnet 172.20] [--dns-allow "10.0.0.2 …"] [--yes]
+#   ./install-selfhost.sh --plan          lists what it would change on this server and touches nothing
 #   ./install-selfhost.sh --uninstall
 #
-# Kurmadan önce aynı listeyi gösterir ve terminal varsa onay ister (--yes ya da terminal yoksa, ör. cloud-init, sormaz).
+# Before installing it shows the same list and, when there is a terminal, asks first (it does not ask
+# with --yes or without a terminal, as in cloud-init).
 #
-# https://orkio.si/selfhost.sh (orkio/site/selfhost.sh) bu dosyayı, orkio-node'u ve fw-boxes.sh'ı indirip özetlerini
-# doğrular ve bunu çalıştırır. Ne yapar:
-#   1. Eksikse Docker'ı (Docker'ın imzalı apt deposundan, compose eklentisiyle), jq'yu ve curl'ü kurar.
-#   2. orkio-node, fw-boxes.sh ve iki systemd birimini (Docker'dan önce ve sonra güvenlik duvarı) kurar.
-#   3. /etc/orkio-node.conf'u yazar: kapasite (verilmezse belleğin 1 GB eksiği), Hub'ın kutu anahtarı, alt ağ
-#      havuzu, SELFHOST=1 (Hub'ın anahtarı kutuyu yönetir ama backup/logs ile içeriğini çekemez).
-#   4. root'un authorized_keys'ine iki kısıtlı anahtar ekler: Hub'ın kurulum servisi (kutu fiilleri) ve Sunucu
-#      2'nin yayını (yalnız imaj ve orkio-node güncellemesi). İkisi de zorunlu komutlu ve kaynak adresli; kabuk
-#      açamaz, tünel kuramaz. Root'a anahtarla giriş kapalıysa (PermitRootLogin no) yalnız anahtarla açar.
-#   5. Sunucuyu kayıt koduyla Hub'a bildirir (POST /api/orkio/selfhost/enroll): Hub adresi bağlantının
-#      kendisinden alır, host anahtarıyla bağlanıp dener ve worker'ı kaydeder. Kutu imajı bir dakika içinde
-#      Sunucu 2'den gelir (orkio-deploy selfhost-sync), kutu kendiliğinden açılır.
+# The starter (selfhost.sh) downloads the signed release that carries this file, orkio-node and
+# fw-boxes.sh, verifies it, and runs this. What it does:
+#   1. Installs Docker (from Docker's signed apt repository, with the compose plugin), jq and curl when
+#      they are missing.
+#   2. Installs orkio-node, fw-boxes.sh and two systemd units (the firewall before and after Docker).
+#   3. Writes /etc/orkio-node.conf: capacity (the server's memory less 1 GB when not given), Orkio's box
+#      access key, the subnet pool, SELFHOST=1 (Orkio's key manages the box but cannot pull its contents
+#      out with backup/logs).
+#   4. Adds two restricted keys to root's authorized_keys: Orkio's provisioning service (box verbs) and
+#      Orkio's deploy server (box image and orkio-node updates only). Both carry a forced command and a
+#      source address; neither can open a shell or a tunnel. If root cannot sign in at all
+#      (PermitRootLogin no), root is allowed by key only.
+#   5. Tells Orkio about the server with the install code (POST /api/orkio/selfhost/enroll): Orkio takes
+#      the address from the connection itself, connects back with the host key to check it, and records
+#      the server. The box image arrives within a minute and the box opens by itself.
 #
-# Önkoşullar: Debian 12 / Ubuntu 22.04+, sabit genel IPv4, 22 (ya da sshd'nin) portu Hub'a ve Sunucu 2'ye açık.
+# Requirements: Debian 12 / Ubuntu 22.04+, a fixed public IPv4, port 22 (or sshd's) open to Orkio's two
+# addresses below.
 set -euo pipefail
 
-# Orkio'nun adresleri ve anahtarlarının açık yarıları (ORKIO.md, self-host). Değişirse bu dosya güncellenir.
-# HUB_KEY: Hub'ın kurulum servisi (ORKIO_PROVISIONER_SSH_KEY'in açık yarısı). DEPLOY_KEY: Sunucu 2'deki
-# /root/.ssh/orkio_selfhost_deploy_ed25519 (orkio-deploy imajı bununla iter).
+# Orkio's addresses and the public halves of its keys. This file changes when they do.
+# HUB_KEY: Orkio's provisioning service. DEPLOY_KEY: Orkio's deploy server (it sends the box image and
+# orkio-node updates with this key).
 HUB_URL=https://hub.orkio.si
 HUB_IP=13.140.142.248
 HUB_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO6nyrNwbnRF00+27gMdlkK137BJOl7r900JXlrs2Y75 orkio-provisioner@hub"
@@ -54,7 +59,7 @@ while [ $# -gt 0 ]; do
 done
 [ "$(id -u)" = 0 ] || die "run this as root (sudo)."
 
-# --- Ayrılış: kutular silinmiş olmalı (panelde self-host'u bitirince Hub siler) ---
+# --- Leaving: the boxes must be gone first (Orkio removes them when you end self-host in the panel) ---
 if [ "$uninstall" = 1 ]; then
   if [ -d /opt/orkio-boxes ] && [ -n "$(ls -A /opt/orkio-boxes 2>/dev/null)" ]; then
     die "boxes still exist in /opt/orkio-boxes. End self-host in the Orkio panel first; Orkio removes them."
@@ -96,10 +101,10 @@ if [ "$uninstall" = 1 ]; then
   exit 0
 fi
 
-# --- Denetimler ---
+# --- Checks ---
 [ "$plan" = 1 ] || [[ "$token" =~ ^[A-Za-z0-9_-]{20,128}$ ]] ||
   die "an install code is needed: copy the command from the Orkio app (Connect your server)."
-# Kutu ağları <subnet>.0.0/16 içinden /28'ler alır: sunucunun kendi ağlarıyla çakışmayan bir 172.16–172.31 seç.
+# Box networks take /28s out of <subnet>.0.0/16: pick a 172.16–172.31 that does not overlap the server's own networks.
 [[ "$subnet" =~ ^172\.(1[6-9]|2[0-9]|3[01])$ ]] || die "--subnet must be between 172.16 and 172.31."
 . /etc/os-release 2>/dev/null || true
 case "${ID:-}" in
@@ -174,9 +179,9 @@ if [ "$yes" != 1 ] && { : </dev/tty; } 2>/dev/null; then
   esac
 fi
 
-# --- 1. Önkoşullar ---
+# --- 1. Requirements ---
 export DEBIAN_FRONTEND=noninteractive
-# İlk açılışta (cloud-init) otomatik güncelleme dpkg kilidini tutar: beklenir, düşülmez.
+# On first boot (cloud-init) unattended upgrades hold the dpkg lock: wait for it instead of failing.
 apt() { apt-get -o DPkg::Lock::Timeout=600 "$@"; }
 if [ ${#need[@]} -gt 0 ]; then
   say "Installing ${need[*]}…"
@@ -196,13 +201,13 @@ if [ "$docker_missing" = 1 ]; then
 fi
 docker compose version >/dev/null 2>&1 || die "Docker's compose plugin isn't working."
 
-# --- 2. orkio-node ve güvenlik duvarı ---
+# --- 2. orkio-node and the firewall ---
 say "Installing Orkio's box manager…"
 install -m 755 -o root -g root "$here/orkio-node" /usr/local/sbin/orkio-node
 install -m 755 -o root -g root "$here/fw-boxes.sh" /usr/local/sbin/fw-boxes.sh
 cat > /etc/systemd/system/fw-boxes.service <<'UNIT'
 [Unit]
-Description=Orkio kutularının yalıtımı (br-orkio*) - Docker'dan önce
+Description=Orkio box isolation (br-orkio*), before Docker
 Before=docker.service
 Wants=network-pre.target
 After=network-pre.target
@@ -217,7 +222,7 @@ WantedBy=multi-user.target docker.service
 UNIT
 cat > /etc/systemd/system/fw-boxes-post.service <<'UNIT'
 [Unit]
-Description=Orkio kutularının yalıtımını Docker açıldıktan sonra yeniden uygula
+Description=Orkio box isolation, applied again after Docker starts
 After=docker.service fw-boxes.service
 Requires=docker.service
 
@@ -230,20 +235,20 @@ ExecStart=/usr/local/sbin/fw-boxes.sh apply
 WantedBy=multi-user.target
 UNIT
 
-# --- 3. Yapılandırma ---
+# --- 3. Configuration ---
 access=$(curl -fsS --proto '=https' "$HUB_URL/api/orkio/access-key" | jq -er .publicKey) ||
   die "couldn't reach Orkio ($HUB_URL). Check the server's internet access and try again."
 if [ ! -f /etc/orkio-node.conf ]; then
   cat > /etc/orkio-node.conf <<CONF
-# orkio-node yapılandırması (self-host) — kapasite kutu SINIRLARI toplamıdır (gerçek kullanım değil)
+# orkio-node configuration (self-host): capacity is the sum of the boxes' LIMITS, not what they use
 CAPACITY_MB=$capacity
 BOX_IMAGE=orkio-box:none
 SUBNET_POOL=$subnet
 BOXES_DIR=/opt/orkio-boxes
 ACCESS_PUBLIC_KEY=$access
 REQUIRE_RELAY_CREDENTIAL=1
-# Müşterinin kendi sunucusu: Hub'ın anahtarı kutuyu yönetir ama içeriğini çekemez (orkio-node
-# backup ve logs fiillerini reddeder; müşteri bunları yerel root olarak alır).
+# Your own server: Orkio's key manages the box but cannot pull its contents out (orkio-node refuses
+# the backup and logs verbs to it; you take those yourself as local root).
 SELFHOST=1
 DNS_ALLOW="$dns_allow"
 CONF
@@ -255,10 +260,10 @@ systemctl enable --now fw-boxes.service fw-boxes-post.service >/dev/null
 # Before Docker at every boot: the boxes' disk images mounted, the host closed to the boxes.
 /usr/local/sbin/orkio-node setup >/dev/null || die "the box manager's boot step failed (orkio-node setup)."
 
-# --- 4. Orkio'nun iki kısıtlı anahtarı ---
+# --- 4. Orkio's two restricted keys ---
 mkdir -p /root/.ssh && chmod 700 /root/.ssh
 touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
-add_key() { # $1=kaynak adres $2=zorunlu komut $3=anahtar
+add_key() { # $1=source address $2=forced command $3=key
   local body; body=$(awk '{print $2}' <<<"$3")
   grep -qF "$body" /root/.ssh/authorized_keys && return 0
   cp -a /root/.ssh/authorized_keys "/root/.ssh/authorized_keys.bak-$(date +%Y%m%d-%H%M%S)"
@@ -266,21 +271,21 @@ add_key() { # $1=kaynak adres $2=zorunlu komut $3=anahtar
 }
 add_key "$HUB_IP" "/usr/local/sbin/orkio-node" "$HUB_KEY"
 add_key "$DEPLOY_IP" "/usr/local/sbin/orkio-node --deploy" "$DEPLOY_KEY"
-# Root'a anahtarla giriş gerekir; parolayla giriş açılmaz.
+# Root needs to sign in by key; password sign-in is never turned on.
 if [ "$root_login_off" = 1 ]; then
   mkdir -p /etc/ssh/sshd_config.d
   printf '# Orkio self-host: root signs in by key only (its keys run one fixed command each).\nPermitRootLogin prohibit-password\n' > "$SSHD_DROPIN"
   sshd -t || { rm -f "$SSHD_DROPIN"; die "couldn't allow key sign-in for root in sshd."; }
   systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
 fi
-# ufw açıksa yalnız Orkio'nun iki adresine bu port açılır.
+# With ufw on, this port is opened to Orkio's two addresses only.
 if [ "$ufw_active" = 1 ]; then
   ufw allow proto tcp from "$HUB_IP" to any port "$ssh_port" >/dev/null
   ufw allow proto tcp from "$DEPLOY_IP" to any port "$ssh_port" >/dev/null
 fi
 host_key=$(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null) || die "this server has no ed25519 SSH host key."
 
-# --- 5. Hub'a kayıt ---
+# --- 5. Connecting to Orkio ---
 say "Connecting this server to your Orkio team…"
 answer=$(jq -cn --arg token "$token" --arg hostKey "$host_key" --argjson port "$ssh_port" \
   --argjson capacityMb "$capacity" --argjson cpus "$cpus" \
