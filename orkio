@@ -141,7 +141,7 @@ cmd_welcome() {
 cmd_status() {
   local mem cpu disk unit
   logo "status"
-  row "Server" "$(hostname 2>/dev/null)  $(muted "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-}")")"
+  row "Server" "$(hostname 2>/dev/null)  $(muted "$([ -r /etc/os-release ] && . /etc/os-release; echo "${PRETTY_NAME:-}")")"
   row "Uptime" "$(uptime_text)  $(muted "load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)")"
   cpu=$(cpu_percent); [ -n "$cpu" ] && row "CPU" "$(bar "$cpu")  ${cpu}%  $(muted "$(nproc 2>/dev/null) cores")"
   mem=$(memory)

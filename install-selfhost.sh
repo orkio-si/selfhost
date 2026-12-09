@@ -154,7 +154,9 @@ fi
 # --- Checks ---
 # Box networks take /28s out of <subnet>.0.0/16: pick a 172.16–172.31 that does not overlap the server's own networks.
 [[ "$subnet" =~ ^172\.(1[6-9]|2[0-9]|3[01])$ ]] || die "--subnet must be between 172.16 and 172.31."
-. /etc/os-release 2>/dev/null || true
+# Read only when it is there: an older bash (macOS) ends the script without a word when `.` finds no file.
+if [ -r /etc/os-release ]; then . /etc/os-release; fi
+[ "$(uname -s)" = Linux ] || die "this installs on a Linux server (Debian 12 or Ubuntu 22.04 or newer), not on $(uname -s). Nothing was changed."
 case "${ID:-}" in
   debian | ubuntu) ;;
   *) die "this needs Debian 12 or Ubuntu 22.04 or newer (found ${PRETTY_NAME:-an unknown system})." ;;

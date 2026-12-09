@@ -37,17 +37,17 @@ Everything that runs on your server is in this repository. Each release is signe
 ## Install
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.0/selfhost.sh | sudo bash
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.1/selfhost.sh | sudo bash
 ```
 
-The starter is pinned to release `v1.1.0`. It downloads that release, checks Orkio's signature and the checksum, and only then runs the installer. If a check fails, nothing is installed.
+The starter is pinned to release `v1.1.1`. It downloads that release, checks Orkio's signature and the checksum, and only then runs the installer. If a check fails, nothing is installed.
 
 The installer asks for your install code, lists every change it is about to make, and asks before it makes any. Leave the code empty to install now and connect later with `sudo orkio connect`.
 
 The Orkio app gives you the same line with your code already in it:
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.0/selfhost.sh | sudo bash -s -- --token <install code>
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.1/selfhost.sh | sudo bash -s -- --token <install code>
 ```
 
 For a server that is being created, put that line with `--yes` in its cloud-init user data.
@@ -61,7 +61,7 @@ Every step uses tools Debian and Ubuntu already have. Steps 1 to 4 need no root,
 1. Download the release.
 
    ```
-   V=v1.1.0
+   V=v1.1.1
    R=https://github.com/orkio-si/selfhost/releases/download/$V
    curl -fsSLO "$R/orkio-selfhost-$V.tar.gz" -O "$R/SHA256SUMS" -O "$R/SHA256SUMS.sig"
    ```
@@ -217,7 +217,7 @@ If the installer stops, it says at which line and nothing is left half connected
 End self-host in the Orkio app first; Orkio then removes your box. After that:
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.0/selfhost.sh | sudo bash -s -- --uninstall
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.1.1/selfhost.sh | sudo bash -s -- --uninstall
 ```
 
 This removes the box manager, the `orkio` command and the welcome screen, the firewall rules, the systemd units, `/etc/orkio`, Orkio's two keys (also from the backups of `authorized_keys` it made), the box images and the log. Docker and your own files stay.
