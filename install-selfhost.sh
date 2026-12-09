@@ -2,18 +2,22 @@
 # install-selfhost.sh: connects your own server to your Orkio team as its self-host server (run as root,
 # on that server).
 #
-#   ./install-selfhost.sh --token <install code> [--capacity <MB>] [--subnet 172.20] [--dns-allow "10.0.0.2 …"] [--yes]
+#   ./install-selfhost.sh [--token <install code>] [--capacity <MB>] [--subnet 172.20] [--dns-allow "10.0.0.2 …"]
+#                         [--no-welcome] [--yes]
 #   ./install-selfhost.sh --plan          lists what it would change on this server and touches nothing
 #   ./install-selfhost.sh --uninstall
 #
 # Before installing it shows the same list and, when there is a terminal, asks first (it does not ask
-# with --yes or without a terminal, as in cloud-init).
+# with --yes or without a terminal, as in cloud-init). Without --token it asks for the install code on
+# the terminal; leave it empty to install now and connect later with `sudo orkio connect`.
 #
 # The starter (selfhost.sh) downloads the signed release that carries this file, orkio-node and
 # fw-boxes.sh, verifies it, and runs this. What it does:
 #   1. Installs Docker (from Docker's signed apt repository, with the compose plugin), jq and curl when
 #      they are missing.
-#   2. Installs orkio-node, fw-boxes.sh and two systemd units (the firewall before and after Docker).
+#   2. Installs orkio-node, fw-boxes.sh and two systemd units (the firewall before and after Docker), the
+#      `orkio` command, Orkio's release key (/etc/orkio, so later box manager updates are accepted only
+#      when signed) and, unless --no-welcome, the welcome screen shown at sign-in.
 #   3. Writes /etc/orkio-node.conf: capacity (the server's memory less 1 GB when not given), Orkio's box
 #      access key, the subnet pool, SELFHOST=1 (Orkio's key manages the box but cannot pull its contents
 #      out with backup/logs).
@@ -39,12 +43,23 @@ DEPLOY_IP=5.189.185.244
 DEPLOY_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPL/7UkbhnQWmIwsq/jS9++mgHdfkaDZG+GJmv05pI+4 orkio-selfhost-deploy"
 SSHD_DROPIN=/etc/ssh/sshd_config.d/60-orkio.conf
 
-say() { printf '\033[1m%s\033[0m\n' "$*"; }
-die() { printf 'Orkio: %s\n' "$*" >&2; exit 1; }
+# Colour only on a terminal; NO_COLOR and a dumb terminal turn it off.
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RESET=$'\033[0m'; ACCENT=$'\033[38;5;27m'; OK=$'\033[38;5;78m'; BAD=$'\033[38;5;203m'
+else
+  BOLD=""; DIM=""; RESET=""; ACCENT=""; OK=""; BAD=""
+fi
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *UTF-8* | *utf8* | *UTF8* | *utf-8*) MARK="◉"; TICK="✓" ;;
+  *) MARK="(o)"; TICK="ok" ;;
+esac
+say() { printf '  %s%s%s %s%s%s\n' "$ACCENT" "$MARK" "$RESET" "$BOLD" "$*" "$RESET"; }
+done_step() { printf '  %s%s%s %s\n' "$OK" "$TICK" "$RESET" "$*"; }
+die() { printf '%sOrkio:%s %s\n' "$BAD" "$RESET" "$*" >&2; exit 1; }
 # A step that fails without its own message still says where (set -e would stop silently).
 trap 'printf "Orkio: setup stopped at line %s (%s). Send this line to Orkio.\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
-token="" capacity="" subnet=172.20 dns_allow="" uninstall=0 plan=0 yes=0
+token="" capacity="" subnet=172.20 dns_allow="" uninstall=0 plan=0 yes=0 welcome=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --token) token=${2:?}; shift 2 ;;
@@ -54,6 +69,7 @@ while [ $# -gt 0 ]; do
     --uninstall) uninstall=1; shift ;;
     --plan) plan=1; shift ;;
     --yes) yes=1; shift ;;
+    --no-welcome) welcome=0; shift ;;
     *) die "unknown option: $1" ;;
   esac
 done
@@ -72,7 +88,9 @@ if [ "$uninstall" = 1 ]; then
   done
   rm -f /etc/systemd/system/fw-boxes.service /etc/systemd/system/fw-boxes-post.service \
     /etc/systemd/system/orkio-node-boot.service \
-    /usr/local/sbin/orkio-node /usr/local/sbin/fw-boxes.sh /etc/orkio-node.conf "$SSHD_DROPIN"
+    /usr/local/sbin/orkio-node /usr/local/sbin/fw-boxes.sh /etc/orkio-node.conf "$SSHD_DROPIN" \
+    /usr/local/bin/orkio /etc/profile.d/orkio-welcome.sh
+  rm -rf /etc/orkio
   systemctl daemon-reload
   if [ -f /root/.ssh/authorized_keys ]; then
     cp -a /root/.ssh/authorized_keys "/root/.ssh/authorized_keys.bak-$(date +%Y%m%d-%H%M%S)"
@@ -101,9 +119,39 @@ if [ "$uninstall" = 1 ]; then
   exit 0
 fi
 
+here=$(cd "$(dirname "$0")" && pwd)
+# The release this is, from the folder the signed tarball unpacks to (orkio-selfhost-v1.2.3).
+version=$(basename "$here"); version=${version#orkio-selfhost-}
+[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || version=""
+has_terminal=0
+if { : </dev/tty; } 2>/dev/null; then has_terminal=1; fi
+
+printf '\n  %s%s%s %sorkio%s  %sself-host %s%s\n\n' "$ACCENT" "$MARK" "$RESET" "$BOLD" "$RESET" "$DIM" "$version" "$RESET"
+
+# --- The install code: given, asked for, or left for later ---
+if [ "$plan" != 1 ] && [ -z "$token" ]; then
+  if [ "$has_terminal" = 1 ] && [ "$yes" != 1 ]; then
+    printf '  Paste the install code from the Orkio app (%sConnect your server%s),\n' "$BOLD" "$RESET" >/dev/tty
+    printf '  or press Enter to install now and connect later with: sudo orkio connect\n\n' >/dev/tty
+    tries=0
+    while :; do
+      printf '  %sInstall code:%s ' "$BOLD" "$RESET" >/dev/tty
+      IFS= read -r token </dev/tty || token=""
+      token=${token//[[:space:]]/}
+      [ -z "$token" ] && break
+      [[ "$token" =~ ^[A-Za-z0-9_-]{20,128}$ ]] && break
+      tries=$((tries + 1)); token=""
+      [ "$tries" -lt 3 ] || die "that isn't an install code. Copy it from the Orkio app and run this again."
+      printf '  That does not look like an install code; try again.\n' >/dev/tty
+    done
+    echo >/dev/tty
+  fi
+  # No terminal (cloud-init) or --yes, and no code: install now, connect later with `sudo orkio connect`.
+fi
+[ -z "$token" ] || [[ "$token" =~ ^[A-Za-z0-9_-]{20,128}$ ]] ||
+  die "that isn't an install code: copy the command from the Orkio app (Connect your server)."
+
 # --- Checks ---
-[ "$plan" = 1 ] || [[ "$token" =~ ^[A-Za-z0-9_-]{20,128}$ ]] ||
-  die "an install code is needed: copy the command from the Orkio app (Connect your server)."
 # Box networks take /28s out of <subnet>.0.0/16: pick a 172.16–172.31 that does not overlap the server's own networks.
 [[ "$subnet" =~ ^172\.(1[6-9]|2[0-9]|3[01])$ ]] || die "--subnet must be between 172.16 and 172.31."
 . /etc/os-release 2>/dev/null || true
@@ -117,8 +165,7 @@ if [ -z "$capacity" ]; then capacity=$((mem_mb - 1024)); fi
   die "the server needs at least 4 GB of memory (or --capacity of at least 2048 MB)."
 [ "$capacity" -le "$mem_mb" ] || die "--capacity can't be more than the server's memory ($mem_mb MB)."
 cpus=$(nproc)
-here=$(cd "$(dirname "$0")" && pwd)
-for f in orkio-node fw-boxes.sh; do [ -f "$here/$f" ] || die "$f is missing next to this script."; done
+for f in orkio-node fw-boxes.sh orkio; do [ -f "$here/$f" ] || die "$f is missing next to this script."; done
 
 # What the server already has, read once: the plan and the steps after it use the same facts. Output is
 # read, then searched: a reader that stops early (grep -q, awk exit) breaks the writer's pipe, which
@@ -148,6 +195,13 @@ show_plan() {
     echo "    (adds /etc/apt/keyrings/docker.gpg and /etc/apt/sources.list.d/docker.list)"
   fi
   echo "  - Write /usr/local/sbin/orkio-node (box manager) and /usr/local/sbin/fw-boxes.sh (box firewall)"
+  echo "  - Write /usr/local/bin/orkio (the orkio command: status, apps, logs; it only reads)"
+  if [ -f "$here/allowed_signers" ]; then
+    echo "  - Write /etc/orkio (Orkio's release key: box manager updates are accepted only when signed with it)"
+  fi
+  if [ "$welcome" = 1 ]; then
+    echo "  - Write /etc/profile.d/orkio-welcome.sh (a welcome screen for interactive sign-ins; --no-welcome skips it)"
+  fi
   echo "  - Add and start fw-boxes.service and fw-boxes-post.service (keep box networks apart)"
   echo "  - Add orkio-node-boot.service: before Docker, mounts each box's disk image (a file under"
   echo "    /opt/orkio-boxes) and closes this server's own addresses to the boxes"
@@ -160,7 +214,11 @@ show_plan() {
     echo "  - Write $SSHD_DROPIN: PermitRootLogin prohibit-password (root by key only, never a password)"
   fi
   if [ "$ufw_active" = 1 ]; then echo "  - ufw: allow TCP port $ssh_port from $HUB_IP and $DEPLOY_IP"; fi
-  echo "  - Tell Orkio this server's address, SSH host key, port $ssh_port, $capacity MB and $cpus CPUs"
+  if [ -n "$token" ]; then
+    echo "  - Tell Orkio this server's address, SSH host key, port $ssh_port, $capacity MB and $cpus CPUs"
+  else
+    echo "  - Not connected to Orkio yet: that happens when you run sudo orkio connect"
+  fi
   echo "Nothing else changes. Undo it all with: --uninstall"
 }
 if [ "$plan" = 1 ]; then
@@ -170,7 +228,7 @@ fi
 show_plan
 echo
 # Asked on the terminal itself (under `curl | bash` stdin is the script); without one, as in cloud-init, it goes on.
-if [ "$yes" != 1 ] && { : </dev/tty; } 2>/dev/null; then
+if [ "$yes" != 1 ] && [ "$has_terminal" = 1 ]; then
   printf 'Continue? [y/N] ' >/dev/tty
   read -r reply </dev/tty || reply=""
   case "$reply" in
@@ -205,6 +263,30 @@ docker compose version >/dev/null 2>&1 || die "Docker's compose plugin isn't wor
 say "Installing Orkio's box manager…"
 install -m 755 -o root -g root "$here/orkio-node" /usr/local/sbin/orkio-node
 install -m 755 -o root -g root "$here/fw-boxes.sh" /usr/local/sbin/fw-boxes.sh
+install -m 755 -o root -g root "$here/orkio" /usr/local/bin/orkio
+# Orkio's release key, from the release whose signature the starter has just checked. With it in place
+# orkio-node takes a box manager update only when it is signed, and never an older release.
+if [ -f "$here/allowed_signers" ]; then
+  install -d -m 755 -o root -g root /etc/orkio
+  install -m 644 -o root -g root "$here/allowed_signers" /etc/orkio/allowed_signers
+  if [ -n "$version" ]; then printf '%s\n' "$version" > /etc/orkio/release; fi
+fi
+if [ "$welcome" = 1 ]; then
+  cat > /etc/profile.d/orkio-welcome.sh <<'WELCOME'
+# Orkio: a welcome screen for interactive sign-ins (orkio welcome). It prints only to a terminal of a
+# login shell, so scp, sftp, rsync and commands run over ssh never see it. Remove this file to turn
+# it off for everyone, or touch ~/.hushlogin for one account.
+case $- in
+  *i*)
+    if [ -t 1 ] && [ -z "${ORKIO_NO_WELCOME:-}" ] && [ ! -e "$HOME/.hushlogin" ] && [ -x /usr/local/bin/orkio ]; then
+      /usr/local/bin/orkio welcome 2>/dev/null || true
+    fi
+    ;;
+esac
+WELCOME
+  chmod 644 /etc/profile.d/orkio-welcome.sh
+fi
+done_step "The box manager, the firewall and the orkio command are installed."
 cat > /etc/systemd/system/fw-boxes.service <<'UNIT'
 [Unit]
 Description=Orkio box isolation (br-orkio*), before Docker
@@ -286,17 +368,16 @@ fi
 host_key=$(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null) || die "this server has no ed25519 SSH host key."
 
 # --- 5. Connecting to Orkio ---
-say "Connecting this server to your Orkio team…"
-answer=$(jq -cn --arg token "$token" --arg hostKey "$host_key" --argjson port "$ssh_port" \
-  --argjson capacityMb "$capacity" --argjson cpus "$cpus" \
-  '{token:$token,hostKey:$hostKey,port:$port,capacityMb:$capacityMb,cpus:$cpus}' |
-  curl -sS -4 --proto '=https' -X POST -H 'content-type: application/json' --data-binary @- \
-    --max-time 120 "$HUB_URL/api/orkio/selfhost/enroll") || die "couldn't reach Orkio to connect the server. Try again."
-if [ "$(jq -r '.ok // false' <<<"$answer" 2>/dev/null)" != true ]; then
-  die "$(jq -r '.message // .error // "Orkio did not accept this server."' <<<"$answer" 2>/dev/null || echo "Orkio did not accept this server.")"
+if [ -z "$token" ]; then
+  echo
+  done_step "Installed. This server is not connected to your Orkio team yet."
+  echo "  When you have an install code (Orkio app, Connect your server), run:"
+  echo
+  echo "      sudo orkio connect"
+  echo
+  exit 0
 fi
-echo
-say "Done. This server is connected to your Orkio team."
-echo "Orkio now sends the box image here and opens your box; that takes a few minutes."
-echo "Follow it in the Orkio panel (Settings → Self-host). You can close this window."
-echo "If something looks wrong later, run: sudo orkio-node doctor (send Orkio what it prints)."
+[ -n "$host_key" ] || die "this server has no ed25519 SSH host key."
+/usr/local/bin/orkio connect --token "$token" || exit 1
+echo "  You can close this window. Later: orkio status, orkio apps, orkio logs, orkio help."
+echo "  If something looks wrong, run: sudo orkio doctor (send Orkio what it prints)."

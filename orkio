@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# orkio — the command for people on an Orkio self-host server. It reads what is there and prints it;
+# the box manager (orkio-node) stays the only thing that changes a box.
+#
+#   orkio              the welcome screen (also shown at sign-in, see /etc/profile.d/orkio-welcome.sh)
+#   orkio status       this server, its connection to Orkio, the firewall and the box manager
+#   orkio apps         your team's box and every other container on this server
+#   orkio logs         the box's output              (-n <lines>, -f to follow, --daemon for the daemon's log)
+#   orkio connect      connect this server to your Orkio team with an install code (asks for it)
+#   orkio doctor       a summary to send Orkio when something is wrong (no secrets, none of your code)
+#   orkio help
+#
+# Everything here only reads, except `connect`. Reading Docker and the box manager's configuration needs
+# root: without it a command shows what it can and says which part needs sudo. Nothing here is on the
+# path of Orkio's own access (its keys run orkio-node, never this), so a broken copy cannot lock Orkio
+# or you out. Colour is off when the output is not a terminal, with NO_COLOR, and on a dumb terminal.
+set -u
+
+HUB_URL=${ORKIO_HUB_URL:-https://hub.orkio.si}
+CONF=${ORKIO_NODE_CONF:-/etc/orkio-node.conf}
+RELEASE_FILE=${ORKIO_RELEASE_FILE:-/etc/orkio/release}
+NODE=${ORKIO_NODE_SELF:-/usr/local/sbin/orkio-node}
+
+# --- Look -------------------------------------------------------------------------------------------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+  if [ "${COLORTERM:-}" = truecolor ] || [ "${COLORTERM:-}" = 24bit ]; then
+    ACCENT=$'\033[38;2;47;91;255m'; GLOW=$'\033[38;2;159;180;255m'
+  else
+    ACCENT=$'\033[38;5;27m'; GLOW=$'\033[38;5;147m'
+  fi
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RESET=$'\033[0m'
+  OK=$'\033[38;5;78m'; WARN=$'\033[38;5;214m'; BAD=$'\033[38;5;203m'
+else
+  ACCENT=""; GLOW=""; BOLD=""; DIM=""; RESET=""; OK=""; WARN=""; BAD=""
+fi
+# The mark needs UTF-8; a C locale gets plain ASCII instead of boxes.
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *UTF-8* | *utf8* | *UTF8* | *utf-8*) MARK="◉"; DOT="●"; SEP="·"; FULL="█"; EMPTY="░" ;;
+  *) MARK="(o)"; DOT="*"; SEP="-"; FULL="#"; EMPTY="." ;;
+esac
+
+logo() { printf '\n  %s%s%s %sorkio%s  %s%s%s\n\n' "$ACCENT" "$MARK" "$RESET" "$BOLD" "$RESET" "$DIM" "$1" "$RESET"; }
+row() { printf '  %s%-12s%s %b\n' "$DIM" "$1" "$RESET" "$2"; }
+good() { printf '%s%s%s %s' "$OK" "$DOT" "$RESET" "$1"; }
+warn() { printf '%s%s%s %s' "$WARN" "$DOT" "$RESET" "$1"; }
+bad() { printf '%s%s%s %s' "$BAD" "$DOT" "$RESET" "$1"; }
+muted() { printf '%s%s%s' "$DIM" "$1" "$RESET"; }
+die() { printf '%sorkio:%s %s\n' "$BAD" "$RESET" "$*" >&2; exit 1; }
+is_root() { [ "$(id -u)" = 0 ]; }
+need_root() { is_root || die "this needs root: sudo orkio $1"; }
+
+bar() { # $1=percent → a ten-cell meter
+  local filled=$(( ($1 + 5) / 10 )) out="" i
+  [ "$filled" -gt 10 ] && filled=10
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if [ "$i" -le "$filled" ]; then out+="$FULL"; else out+="$EMPTY"; fi
+  done
+  printf '%s%s%s' "$GLOW" "$out" "$RESET"
+}
+
+# --- Facts (each one cheap, each one allowed to be missing) -------------------------------------------
+cpu_percent() { # one 0.1 s sample of /proc/stat
+  local a b idle1 total1 idle2 total2
+  read -r _ a < /proc/stat 2>/dev/null || { echo ""; return; }
+  sleep 0.1
+  read -r _ b < /proc/stat 2>/dev/null || { echo ""; return; }
+  # shellcheck disable=SC2086
+  set -- $a; idle1=$(( $4 + ${5:-0} )); total1=0; for a in "$@"; do total1=$(( total1 + a )); done
+  # shellcheck disable=SC2086
+  set -- $b; idle2=$(( $4 + ${5:-0} )); total2=0; for b in "$@"; do total2=$(( total2 + b )); done
+  [ "$total2" -gt "$total1" ] || { echo 0; return; }
+  echo $(( 100 - (100 * (idle2 - idle1)) / (total2 - total1) ))
+}
+memory() { # "usedMb totalMb percent"
+  awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END { if (t > 0) printf "%d %d %d", (t-a)/1024, t/1024, (100*(t-a))/t }' \
+    /proc/meminfo 2>/dev/null
+}
+gb() { awk -v m="$1" 'BEGIN { printf "%.1f", m / 1024 }'; }
+uptime_text() {
+  local s; s=$(cut -d. -f1 /proc/uptime 2>/dev/null) || return
+  if [ "$s" -ge 172800 ]; then echo "$(( s / 86400 )) days"
+  elif [ "$s" -ge 7200 ]; then echo "$(( s / 3600 )) hours"
+  else echo "$(( s / 60 )) minutes"; fi
+}
+can_docker() { command -v docker > /dev/null 2>&1 && timeout 2 docker info > /dev/null 2>&1; }
+running_containers() { timeout 2 docker ps -q 2>/dev/null | wc -l | tr -d ' '; }
+boxes() { timeout 2 docker ps -a --filter 'name=^orkio-' --format '{{.Names}}' 2>/dev/null | sort; }
+box_state() { # "status health" of a box container
+  timeout 2 docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null
+}
+# A TCP handshake with Orkio, one second at most. bash's /dev/tcp, so no curl and no TLS at sign-in.
+orkio_reachable() {
+  local host=${HUB_URL#https://}; host=${host%%/*}
+  timeout 1 bash -c "exec 3<>/dev/tcp/$host/443" 2>/dev/null
+}
+release() { cat "$RELEASE_FILE" 2>/dev/null || echo "unknown"; }
+
+box_line() { # the state of the team's box, as one coloured phrase
+  local names name state
+  names=$(boxes)
+  [ -n "$names" ] || { muted "not open yet"; return; }
+  name=$(printf '%s\n' "$names" | head -n 1)
+  state=$(box_state "$name")
+  case "$state" in
+    "running healthy") good "running" ;;
+    "running starting") warn "starting" ;;
+    running*) warn "running, not healthy" ;;
+    restarting*) bad "restarting" ;;
+    "") muted "unknown" ;;
+    *) warn "${state%% *}" ;;
+  esac
+}
+
+# --- welcome ------------------------------------------------------------------------------------------
+cmd_welcome() {
+  local host mem used total pct cpu cores containers
+  host=$(hostname 2>/dev/null || echo "this server")
+  logo "self-host"
+  printf '  Welcome to %s%s%s.\n\n' "$BOLD" "$host" "$RESET"
+  if orkio_reachable; then row "Orkio" "$(good connected)"; else row "Orkio" "$(bad "not reachable")"; fi
+  if can_docker; then
+    row "Box" "$(box_line)"
+    containers=$(running_containers)
+    row "Containers" "${containers:-0} running"
+  else
+    row "Box" "$(muted "sudo orkio status")"
+  fi
+  cpu=$(cpu_percent); cores=$(nproc 2>/dev/null || echo "?")
+  [ -n "$cpu" ] && row "CPU" "$(bar "$cpu")  ${cpu}%  $(muted "$cores cores")"
+  mem=$(memory)
+  if [ -n "$mem" ]; then
+    # shellcheck disable=SC2086
+    set -- $mem; used=$1; total=$2; pct=$3
+    row "Memory" "$(bar "$pct")  $(gb "$used") / $(gb "$total") GB"
+  fi
+  row "Uptime" "$(uptime_text)"
+  printf '\n  %sorkio status %s orkio apps %s orkio logs %s orkio help%s\n\n' "$DIM" "$SEP" "$SEP" "$SEP" "$RESET"
+}
+
+# --- status -------------------------------------------------------------------------------------------
+cmd_status() {
+  local mem cpu disk unit
+  logo "status"
+  row "Server" "$(hostname 2>/dev/null)  $(muted "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-}")")"
+  row "Uptime" "$(uptime_text)  $(muted "load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)")"
+  cpu=$(cpu_percent); [ -n "$cpu" ] && row "CPU" "$(bar "$cpu")  ${cpu}%  $(muted "$(nproc 2>/dev/null) cores")"
+  mem=$(memory)
+  if [ -n "$mem" ]; then
+    # shellcheck disable=SC2086
+    set -- $mem
+    row "Memory" "$(bar "$3")  $(gb "$1") / $(gb "$2") GB"
+  fi
+  disk=$(df -Pm / 2>/dev/null | awk 'NR==2 { printf "%d %d %d", $3, $2, ($3*100)/$2 }')
+  if [ -n "$disk" ]; then
+    # shellcheck disable=SC2086
+    set -- $disk
+    row "Disk" "$(bar "$3")  $(gb "$1") / $(gb "$2") GB"
+  fi
+  echo
+  if orkio_reachable; then row "Orkio" "$(good "connected")  $(muted "${HUB_URL#https://}")"
+  else row "Orkio" "$(bad "not reachable")  $(muted "${HUB_URL#https://} port 443")"; fi
+  row "Release" "$(release)"
+  if ! is_root; then
+    printf '\n  %sThe box, the firewall and the box manager need root: sudo orkio status%s\n\n' "$DIM" "$RESET"
+    return 0
+  fi
+  if can_docker; then
+    row "Box" "$(box_line)"
+    row "Containers" "$(running_containers) running"
+  else
+    row "Docker" "$(bad "not running")"
+  fi
+  local label state
+  for unit in fw-boxes:Firewall fw-boxes-post:Firewall+ orkio-node-boot:Boot; do
+    label=${unit#*:}; unit=${unit%%:*}
+    state=$(systemctl is-active "$unit" 2>/dev/null); state=${state:-unknown}
+    if [ "$state" = active ]; then row "$label" "$(good active)  $(muted "$unit.service")"
+    else row "$label" "$(bad "$state")  $(muted "$unit.service")"; fi
+  done
+  if iptables -C INPUT -j ORKIO-NODE-HOST 2>/dev/null; then row "Host rule" "$(good "boxes are closed to this server")"
+  else row "Host rule" "$(bad missing)  $(muted "sudo orkio doctor")"; fi
+  if [ -r "$CONF" ]; then
+    row "Capacity" "$(sed -n 's/^CAPACITY_MB=//p' "$CONF" | tail -n 1) MB for boxes"
+    row "Box image" "$(sed -n 's/^BOX_IMAGE=//p' "$CONF" | tail -n 1)"
+  fi
+  echo
+}
+
+# --- apps ---------------------------------------------------------------------------------------------
+cmd_apps() {
+  need_root apps
+  can_docker || die "Docker isn't running on this server."
+  logo "apps"
+  local rows
+  rows=$(timeout 10 docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}' 2>/dev/null | sort)
+  if [ -z "$rows" ]; then printf '  %sNo containers on this server.%s\n\n' "$DIM" "$RESET"; return 0; fi
+  # One pass of docker stats for the running ones: name → "cpu mem".
+  local stats; stats=$(timeout 10 docker stats --no-stream --format '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}' 2>/dev/null)
+  printf '  %s%-26s %-12s %-8s %-20s %s%s\n' "$DIM" "NAME" "STATE" "CPU" "MEMORY" "IMAGE" "$RESET"
+  local name state status image line cpu mem mark
+  while IFS=$'\t' read -r name state status image; do
+    line=$(printf '%s\n' "$stats" | awk -F'\t' -v n="$name" '$1 == n { print $2 "\t" $3 }')
+    cpu=${line%%$'\t'*}; mem=${line#*$'\t'}; [ -n "$line" ] || { cpu="-"; mem="-"; }
+    case "$state" in
+      running) case "$status" in *unhealthy*) mark=$WARN ;; *) mark=$OK ;; esac ;;
+      restarting) mark=$BAD ;;
+      *) mark=$DIM ;;
+    esac
+    case "$name" in orkio-*) name="$BOLD$(printf '%-26s' "$name")$RESET" ;; *) name=$(printf '%-26s' "$name") ;; esac
+    printf '  %s %s%-12s%s %-8s %-20s %s%s%s\n' "$name" "$mark" "$state" "$RESET" "$cpu" "${mem%% /*}" "$DIM" "$image" "$RESET"
+  done <<< "$rows"
+  printf '\n  %sYour team'"'"'s box is the one named orkio-<id>. Logs: orkio logs%s\n\n' "$DIM" "$RESET"
+}
+
+# --- logs ---------------------------------------------------------------------------------------------
+cmd_logs() {
+  need_root logs
+  local lines=100 follow=0 daemon=0 box=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n | --lines) lines=${2:-}; shift 2 ;;
+      -f | --follow) follow=1; shift ;;
+      --daemon) daemon=1; shift ;;
+      -*) die "unknown option for logs: $1" ;;
+      *) box=$1; shift ;;
+    esac
+  done
+  [[ "$lines" =~ ^[0-9]{1,5}$ ]] || die "-n takes a number of lines."
+  if [ -z "$box" ]; then
+    box=$(boxes | head -n 1)
+    [ -n "$box" ] || die "there is no box on this server yet."
+  fi
+  case "$box" in orkio-*) ;; *) box="orkio-$box" ;; esac
+  [[ "$box" =~ ^orkio-[a-z0-9]{6,12}$ ]] || die "that doesn't look like a box: $box"
+  timeout 2 docker inspect "$box" > /dev/null 2>&1 || die "no such box: $box (see: orkio apps)"
+  if [ "$daemon" = 1 ]; then
+    # The daemon writes its own log inside the box's home.
+    if [ "$follow" = 1 ]; then exec docker exec "$box" sh -c "tail -n $lines -F \"\$HOME\"/.orkio/daemon.log 2>/dev/null || tail -n $lines -F \"\$HOME\"/.paseo/daemon.log"; fi
+    exec docker exec "$box" sh -c "tail -n $lines \"\$HOME\"/.orkio/daemon.log 2>/dev/null || tail -n $lines \"\$HOME\"/.paseo/daemon.log"
+  fi
+  if [ "$follow" = 1 ]; then exec docker logs --tail "$lines" -f "$box"; fi
+  exec docker logs --tail "$lines" "$box"
+}
+
+# --- connect ------------------------------------------------------------------------------------------
+# Tells Orkio about this server with an install code. Orkio takes the address from the connection itself,
+# connects back with the SSH host key to check it, and records the server.
+cmd_connect() {
+  need_root connect
+  local token=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token) token=${2:-}; shift 2 ;;
+      *) die "unknown option for connect: $1" ;;
+    esac
+  done
+  for tool in curl jq; do command -v "$tool" > /dev/null || die "$tool is needed."; done
+  [ -r "$CONF" ] || die "this server isn't set up for Orkio yet (no $CONF)."
+  if [ -z "$token" ]; then
+    { : < /dev/tty; } 2>/dev/null || die "an install code is needed: orkio connect --token <code>"
+    logo "connect"
+    printf '  Get an install code in the Orkio app, under %sConnect your server%s.\n' "$BOLD" "$RESET" > /dev/tty
+    printf '  It works once and runs out after 24 hours.\n\n' > /dev/tty
+    local tries=0
+    while [ -z "$token" ]; do
+      tries=$(( tries + 1 ))
+      printf '  %sInstall code:%s ' "$BOLD" "$RESET" > /dev/tty
+      IFS= read -r token < /dev/tty || token=""
+      token=${token//[[:space:]]/}
+      if [[ ! "$token" =~ ^[A-Za-z0-9_-]{20,128}$ ]]; then
+        token=""
+        [ "$tries" -lt 3 ] || die "that isn't an install code. Copy it from the Orkio app and run: sudo orkio connect"
+        printf '  %sThat does not look like an install code; try again.%s\n' "$WARN" "$RESET" > /dev/tty
+      fi
+    done
+  fi
+  [[ "$token" =~ ^[A-Za-z0-9_-]{20,128}$ ]] || die "that isn't an install code."
+  local capacity cpus port key answer
+  capacity=$(sed -n 's/^CAPACITY_MB=//p' "$CONF" | tail -n 1)
+  [[ "$capacity" =~ ^[0-9]+$ ]] || die "couldn't read the capacity from $CONF."
+  cpus=$(nproc)
+  port=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}'); port=${port:-22}
+  key=$(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null) || die "this server has no ed25519 SSH host key."
+  printf '  Connecting this server to your Orkio team…\n'
+  answer=$(jq -cn --arg token "$token" --arg hostKey "$key" --argjson port "$port" \
+    --argjson capacityMb "$capacity" --argjson cpus "$cpus" \
+    '{token:$token,hostKey:$hostKey,port:$port,capacityMb:$capacityMb,cpus:$cpus}' |
+    curl -sS -4 --proto '=https' -X POST -H 'content-type: application/json' --data-binary @- \
+      --max-time 120 "$HUB_URL/api/orkio/selfhost/enroll") || die "couldn't reach Orkio to connect the server. Try again."
+  if [ "$(jq -r '.ok // false' <<< "$answer" 2>/dev/null)" != true ]; then
+    die "$(jq -r '.message // .error // "Orkio did not accept this server."' <<< "$answer" 2>/dev/null || echo "Orkio did not accept this server.")"
+  fi
+  printf '\n  %s%s%s %sConnected.%s Orkio now sends the box image here and opens your box;\n' "$OK" "$DOT" "$RESET" "$BOLD" "$RESET"
+  printf '  that takes a few minutes. Follow it in the Orkio app, or here with: orkio status\n\n'
+}
+
+cmd_help() {
+  logo "self-host $(release)"
+  cat << HELP
+  ${BOLD}orkio${RESET}              the welcome screen
+  ${BOLD}orkio status${RESET}       this server, its connection to Orkio, the firewall and the box manager
+  ${BOLD}orkio apps${RESET}         your team's box and every other container here
+  ${BOLD}orkio logs${RESET}         the box's output      ${DIM}-n <lines>   -f follow   --daemon the daemon's log${RESET}
+  ${BOLD}orkio connect${RESET}      connect this server to your Orkio team with an install code
+  ${BOLD}orkio doctor${RESET}       a summary to send Orkio when something is wrong
+
+  ${DIM}Most of these read Docker and need root: sudo orkio status
+  The welcome screen at sign-in: remove /etc/profile.d/orkio-welcome.sh to turn it off,
+  or touch ~/.hushlogin for one account.
+  Docs and source: https://github.com/orkio-si/selfhost${RESET}
+
+HELP
+}
+
+case "${1:-welcome}" in
+  welcome) cmd_welcome ;;
+  status) cmd_status ;;
+  apps | ps) shift; cmd_apps "$@" ;;
+  logs) shift; cmd_logs "$@" ;;
+  connect) shift; cmd_connect "$@" ;;
+  doctor) need_root doctor; exec "$NODE" doctor ;;
+  version | --version | -v) release ;;
+  help | --help | -h) cmd_help ;;
+  *) printf '%sorkio:%s unknown command: %s\n\n' "$BAD" "$RESET" "$1" >&2; cmd_help >&2; exit 2 ;;
+esac

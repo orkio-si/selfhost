@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# orkio-node: the life cycle of Orkio boxes on a server (the one door Orkio's provisioning service has).
+# orkio-node — the life cycle of Orkio boxes on a server (the one door Orkio's provisioning service has).
+# (This line's first words are how a running orkio-node recognises a newer one in self-update: keep them.)
 #
 # Orkio reaches this server only through the forced command in authorized_keys:
 #   from="<orkio-ip>",command="/usr/local/sbin/orkio-node",no-pty,no-port-forwarding,... ssh-ed25519 … orkio-provisioner
@@ -33,7 +34,12 @@
 #   load-image                       a box image on stdin (docker save, may be gzipped): only
 #                                    orkio-box:<version>-<commit> is accepted and BOX_IMAGE is set to it; new
 #                                    boxes open on it, existing ones move with `upgrade`
-#   self-update                      a new version of orkio-node on stdin: installed if it passes a syntax check
+#   self-update                      a new version of orkio-node on stdin. On a server that holds Orkio's release
+#                                    key ($SIGNERS, every self-host install) it must be a signed release: a tar of
+#                                    orkio-node, SHA256SUMS and SHA256SUMS.sig (and optionally the orkio command),
+#                                    accepted only if the signature is the release key's, the files match the
+#                                    signed sums and the release is not older than the installed one. Elsewhere
+#                                    (Orkio's own servers): the script itself, installed if it passes a syntax check
 #   doctor                           local only (root): a plain-text summary to send Orkio when something is
 #                                    wrong; version, server, firewall, box health, network from the box,
 #                                    people's sign-ins (present or not, nothing more), daemon warnings. It
@@ -89,6 +95,12 @@ BOOT_UNIT=${ORKIO_NODE_BOOT_UNIT:-/etc/systemd/system/orkio-node-boot.service}
 LOCK=${ORKIO_NODE_LOCK:-/run/orkio-node.lock}
 LOG=${ORKIO_NODE_LOG:-/var/log/orkio-node.log}
 SELF=${ORKIO_NODE_SELF:-/usr/local/sbin/orkio-node}
+# Orkio's release key on this server and the release it runs (install-selfhost.sh writes both). With
+# the key in place, self-update takes only a release signed by it: the deploy key alone can then no
+# longer change what runs as root here.
+SIGNERS=${ORKIO_NODE_SIGNERS:-/etc/orkio/allowed_signers}
+RELEASE_FILE=${ORKIO_NODE_RELEASE:-/etc/orkio/release}
+CLI=${ORKIO_NODE_CLI:-/usr/local/bin/orkio}
 
 reply() { printf '%s\n' "$1"; }
 fail() { jq -cn --arg e "$1" '{ok:false,error:$e}' >&3; exit 1; }
@@ -668,13 +680,61 @@ do_load_image() {
 }
 if [ "$verb" = load-image ]; then do_load_image; exit 0; fi
 
-do_self_update() {
-  local tmp; tmp=$(mktemp "$(dirname "$SELF")/.orkio-node.XXXXXX")
-  head -c 262144 > "$tmp"
-  if ! head -1 "$tmp" | grep -qx '#!/usr/bin/env bash' || ! grep -q '^# orkio-node — ' "$tmp" || ! bash -n "$tmp"; then
-    rm -f "$tmp"; fail "invalid_script"
+# "v1.2.3" as one comparable number; empty for anything else.
+release_number() {
+  [[ "$1" =~ ^v([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})$ ]] || return 0
+  printf '%d' $(( 10#${BASH_REMATCH[1]} * 100000000 + 10#${BASH_REMATCH[2]} * 10000 + 10#${BASH_REMATCH[3]} ))
+}
+looks_like_node() {
+  head -n 1 "$1" | grep -qx '#!/usr/bin/env bash' && grep -q '^# orkio-node — ' "$1" && bash -n "$1"
+}
+# A signed release bundle: nothing in it is trusted until the signature over SHA256SUMS holds, and then
+# only the files those sums name. The release's version is read from the signed sums themselves (they
+# list orkio-selfhost-<version>.tar.gz), so an old signed release can't be replayed as a downgrade.
+signed_self_update() {  # $1 = the bundle
+  local dir=$2 version have want f
+  mkdir "$dir/x"
+  # Only these members are taken out of the archive, whatever else it holds.
+  tar -xf "$1" -C "$dir/x" --no-same-owner --no-same-permissions orkio-node SHA256SUMS SHA256SUMS.sig 2>/dev/null ||
+    fail "invalid_bundle"
+  tar -xf "$1" -C "$dir/x" --no-same-owner --no-same-permissions orkio 2>/dev/null || true
+  for f in orkio-node SHA256SUMS SHA256SUMS.sig; do
+    [ -f "$dir/x/$f" ] && [ ! -L "$dir/x/$f" ] || fail "invalid_bundle"
+  done
+  command -v ssh-keygen >/dev/null || fail "ssh_keygen_missing"
+  ssh-keygen -Y verify -f "$SIGNERS" -I release@orkio.si -n orkio-selfhost -s "$dir/x/SHA256SUMS.sig" \
+    < "$dir/x/SHA256SUMS" >/dev/null 2>&1 || fail "bad_signature"
+  (cd "$dir/x" && grep -E '^[0-9a-f]{64}  orkio-node$' SHA256SUMS | sha256sum -c --quiet - >/dev/null 2>&1) ||
+    fail "checksum_mismatch"
+  version=$(grep -oE 'orkio-selfhost-v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz$' "$dir/x/SHA256SUMS" | head -n 1)
+  version=${version#orkio-selfhost-}; version=${version%.tar.gz}
+  want=$(release_number "$version"); [ -n "$want" ] || fail "invalid_release"
+  have=$(release_number "$(cat "$RELEASE_FILE" 2>/dev/null || true)")
+  [ -z "$have" ] || [ "$want" -ge "$have" ] || fail "older_release"
+  looks_like_node "$dir/x/orkio-node" || fail "invalid_script"
+  # The orkio command rides along when the signed sums name it too; without that it is left as it is.
+  if [ -f "$dir/x/orkio" ] && [ ! -L "$dir/x/orkio" ] &&
+    (cd "$dir/x" && grep -E '^[0-9a-f]{64}  orkio$' SHA256SUMS | sha256sum -c --quiet - >/dev/null 2>&1) &&
+    bash -n "$dir/x/orkio"; then
+    install -m 755 -o root -g root "$dir/x/orkio" "$CLI.new" && mv "$CLI.new" "$CLI"
   fi
-  chmod 755 "$tmp"; mv "$tmp" "$SELF"
+  chmod 755 "$dir/x/orkio-node"; mv "$dir/x/orkio-node" "$SELF"
+  mkdir -p "$(dirname "$RELEASE_FILE")" && printf '%s\n' "$version" > "$RELEASE_FILE"
+  log "self-update $version $(sha256sum "$SELF" | cut -c1-12) signed"
+  jq -cn --arg release "$version" '{ok:true,release:$release,signed:true}'
+}
+do_self_update() {
+  # Next to $SELF, so the final mv stays on one filesystem (it replaces the running script in one step).
+  local dir; dir=$(mktemp -d "$(dirname "$SELF")/.orkio-update.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "rm -rf '$dir'" EXIT
+  head -c 2097152 > "$dir/in"
+  if [ -s "$SIGNERS" ]; then
+    signed_self_update "$dir/in" "$dir"
+    return
+  fi
+  looks_like_node "$dir/in" || fail "invalid_script"
+  chmod 755 "$dir/in"; mv "$dir/in" "$SELF"
   log "self-update $(sha256sum "$SELF" | cut -c1-12)"
   jq -cn '{ok:true}'
 }
