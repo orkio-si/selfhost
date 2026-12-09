@@ -36,10 +36,10 @@ Everything that runs on your server is in this repository. Each release is signe
 ## Install
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.0.2/selfhost.sh | sudo bash -s -- --token <install code>
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.0.3/selfhost.sh | sudo bash -s -- --token <install code>
 ```
 
-The starter is pinned to release `v1.0.2`. It downloads that release, checks Orkio's signature and the checksum, lists every change it is about to make, and asks before it makes any. If a check fails, nothing is installed.
+The starter is pinned to release `v1.0.3`. It downloads that release, checks Orkio's signature and the checksum, lists every change it is about to make, and asks before it makes any. If a check fails, nothing is installed.
 
 The Orkio app gives you this line with your code filled in. For a server that is being created, put the same line with `--yes` in its cloud-init user data.
 
@@ -52,7 +52,7 @@ Every step uses tools Debian and Ubuntu already have. Steps 1 to 4 need no root,
 1. Download the release.
 
    ```
-   V=v1.0.2
+   V=v1.0.3
    R=https://github.com/orkio-si/selfhost/releases/download/$V
    curl -fsSLO "$R/orkio-selfhost-$V.tar.gz" -O "$R/SHA256SUMS" -O "$R/SHA256SUMS.sig"
    ```
@@ -165,7 +165,7 @@ If the installer stops, it says at which line and nothing is left half connected
 End self-host in the Orkio app first; Orkio then removes your box. After that:
 
 ```
-curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.0.2/selfhost.sh | sudo bash -s -- --uninstall
+curl -fsSL https://github.com/orkio-si/selfhost/releases/download/v1.0.3/selfhost.sh | sudo bash -s -- --uninstall
 ```
 
 This removes the box manager, the firewall rules, the systemd units, Orkio's two keys (also from the backups of `authorized_keys` it made), the box images and the log. Docker and your own files stay.
@@ -176,6 +176,6 @@ Report a vulnerability through https://orkio.si/contact and say it is about secu
 
 ## License
 
-Copyright Orkio. The source is published so that you can read and verify what runs on your server. It is not an open source license: all rights are reserved.
+Copyright Orkio. The source is published so that you can read and verify what runs on your server.
 
 This repository is published from Orkio's own source by its release process. Pull requests are not merged here; send changes and questions through https://orkio.si/contact.
