@@ -218,6 +218,10 @@ show_plan() {
   if [ "$ufw_active" = 1 ]; then echo "  - ufw: allow TCP port $ssh_port from $HUB_IP and $DEPLOY_IP"; fi
   if [ -n "$token" ]; then
     echo "  - Tell Orkio this server's address, SSH host key, port $ssh_port, $capacity MB and $cpus CPUs"
+    echo "  - If you left the search for Paseo data on where you got this command: once your team's box is open,"
+    echo "    look for a .paseo folder in this server's home folders and tell your team's owner and admins whose"
+    echo "    they are, how many chats, projects and schedules they hold and their size. Nothing is copied until"
+    echo "    one of them asks for it in the app."
   else
     echo "  - Not connected to Orkio yet: that happens when you run sudo orkio connect"
   fi
